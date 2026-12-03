@@ -768,9 +768,16 @@ class SqliteBackend(DiskBackend):
         opens -- still being open when the database file goes, which leaves the
         sidecars behind with nothing to belong to. Removed explicitly so
         "destroy" means the whole store whichever order the handles close in.
+
+        A sidecar has to be *named*, which is the one thing here that cannot
+        take ``storage_path`` as it came: every other use hands it to ``os`` or
+        to the SQLite driver, both of which accept any ``os.PathLike``, so a
+        caller may well have passed a ``Path``. Decoded once rather than
+        assumed to be a string.
         """
         self.close()
-        for sidecar in (self.storage_path + "-wal", self.storage_path + "-shm"):
+        path = os.fsdecode(self.storage_path)
+        for sidecar in (path + "-wal", path + "-shm"):
             try:
                 os.remove(sidecar)
             except FileNotFoundError:

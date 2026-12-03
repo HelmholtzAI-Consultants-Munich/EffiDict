@@ -42,7 +42,7 @@ from effidict import (
     SqliteBackend,
 )
 
-from .conftest import release_store
+from .conftest import backend_marks, release_store
 from .helpers import (
     HOLD_SECONDS,
     WAIT_SECONDS,
@@ -79,9 +79,20 @@ THREAD_AFFINE_BACKENDS = set()
 #: backend that cannot be pickled never reaches a worker, so parametrizing over
 #: the whole matrix would only re-report issue 2.3, which
 #: ``test_all_backends_are_picklable`` already owns.
+#:
+#: Built through ``backend_marks`` rather than from the bare classes. Naming
+#: ``backend_cls`` in a ``parametrize`` overrides the fixture, and with it the
+#: optional-dependency skips the fixture would have applied -- which began to
+#: matter when issue 2.3 put ``Hdf5Backend`` in this set. Without h5py
+#: installed these four specs then built a backend that raises ``ImportError``:
+#: the unmarked spec reported it as a failure, and the three xfailed ones
+#: absorbed it, which is the drift their own docstrings warn about.
 over_picklable_backends = pytest.mark.parametrize(
-    "backend_cls", sorted(PICKLABLE_BACKENDS, key=lambda c: c.__name__),
-    ids=lambda cls: cls.__name__,
+    "backend_cls",
+    [
+        pytest.param(cls, id=cls.__name__, marks=backend_marks(cls))
+        for cls in sorted(PICKLABLE_BACKENDS, key=lambda c: c.__name__)
+    ],
 )
 
 

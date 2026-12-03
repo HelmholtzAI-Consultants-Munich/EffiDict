@@ -326,6 +326,31 @@ def test_destroy_is_explicit_and_idempotent(backend_cls, storage_dir):
         _remove(path)
 
 
+def test_destroy_removes_the_store_given_a_path_like_path(backend_cls, storage_dir):
+    """``destroy()`` means the whole store whatever kind of path named it.
+
+    ``storage_path`` is whatever the caller passed, and nothing converts it:
+    three of the four backends hand it straight to ``os``, to ``shutil`` or to
+    h5py, all of which take any ``os.PathLike``, so a caller may reasonably have
+    passed a ``Path``. SQLite is the one that has to *name* a second file -- the
+    WAL sidecars are the database's own name plus a suffix -- and so the one
+    that can forget the path need not be a string. Getting that wrong fails
+    after the handle is already closed, which leaves the store on disk with
+    nothing holding it.
+    """
+    path = storage_dir / "store"  # a Path, deliberately not a str
+    backend = backend_cls(path)
+    backend.serialize("k", "v")
+
+    try:
+        backend.destroy()
+
+        left = sorted(os.listdir(storage_dir))
+        assert not left, f"destroy() left part of the store behind: {left}"
+    finally:
+        _remove(path)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="__exit__ calls close(), which destroys the storage (issue 3.1)",
