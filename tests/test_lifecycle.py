@@ -37,7 +37,7 @@ import shutil
 
 import pytest
 
-from effidict import EffiDict
+from effidict import EffiDict, SqliteBackend
 
 from .conftest import DEFAULT_POLICY, release_store
 from .helpers import on_disk
@@ -349,6 +349,54 @@ def test_destroy_removes_the_store_given_a_path_like_path(backend_cls, storage_d
         assert not left, f"destroy() left part of the store behind: {left}"
     finally:
         _remove(path)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="symlinks need privilege on Windows"
+)
+def test_destroy_through_a_symlink_leaves_the_neighbours_alone(storage_dir):
+    """``destroy()`` may remove the store and nothing else standing beside it.
+
+    SQLite alone, because it is the one backend that names a *neighbouring*
+    file: the WAL sidecars are the database's own name plus a suffix. The name
+    it has to work from is the path the caller gave, and that is not the one
+    the library uses -- SQLite resolves a link, so a store opened as
+    ``alias.db`` keeps its WAL beside ``real.db``. Appending to the alias
+    therefore names two files this store never created, and removes whatever a
+    neighbour happens to have called that.
+
+    What is left standing is deliberate: ``destroy()`` unlinks the path it was
+    given, which is the link, and the target it points at is somebody's
+    decision to have made a link to, not this call's to undo.
+    """
+    real = storage_dir / "real.db"
+    real.touch()
+    alias = storage_dir / "alias.db"
+    alias.symlink_to(real)
+
+    # Not a sidecar. Nothing wrote it but this test, and it is named after the
+    # alias, which is exactly the name SQLite never uses.
+    bystander = storage_dir / "alias.db-wal"
+    bystander.write_text("someone else's file")
+
+    backend = SqliteBackend(str(alias))
+    backend.serialize("k", "v")
+
+    try:
+        backend.destroy()
+
+        assert bystander.exists(), "destroy() removed a file it did not create"
+        assert bystander.read_text() == "someone else's file", (
+            "destroy() overwrote a file it did not create"
+        )
+        assert not os.path.lexists(alias), "destroy() left the link it was given"
+        assert real.exists(), "destroy() removed the link's target"
+    finally:
+        for leftover in storage_dir.iterdir():
+            if leftover.is_symlink():
+                leftover.unlink()
+            else:
+                _remove(leftover)
 
 
 @pytest.mark.xfail(

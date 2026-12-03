@@ -15,6 +15,7 @@ into an ndarray, and SQLite/JSON return a tuple as a list.
 from __future__ import annotations
 
 import os
+import pickle
 import shutil
 import stat
 from unittest import mock
@@ -697,6 +698,45 @@ def test_has_does_not_report_a_closed_store_as_absent(backend, backend_cls):
 
     with pytest.raises(refusal):
         backend.has("present")
+
+
+def test_close_refuses_the_next_read_however_the_handle_stood(
+    backend, backend_cls
+):
+    """``close()`` ends the store for this instance, handle open or not.
+
+    The lazy handle issue 2.3 introduced opens on first use, and ``close()``
+    recorded itself only by leaving a closed handle behind -- which a backend
+    that was unpickled and never read does not have. So the same two calls,
+    ``close()`` then a read, refused when something had opened the handle first
+    and *opened the store* when nothing had, with the caller given no way to
+    tell which of the two they held.
+
+    The expectation is taken from the arrangement that was already right rather
+    than written as a literal: whatever closing an opened handle refuses with,
+    closing an unopened one has to refuse with too.
+    """
+    if backend_cls not in CLOSE_THE_HANDLE:
+        pytest.skip(f"{backend_cls.__name__} holds no handle to close")
+
+    backend.serialize("present", "a value")
+
+    # Taken before the close, and holding nothing but the path and a mode: this
+    # is the copy a worker process gets, and it has never opened anything.
+    unread = pickle.loads(pickle.dumps(backend))
+
+    backend.close()
+    unread.close()
+
+    try:
+        value = backend.deserialize("present")
+    except Exception as exc:  # noqa: BLE001 - the class is what is being read
+        refusal = type(exc)
+    else:
+        pytest.fail(f"a closed store answered the read with {value!r}")
+
+    with pytest.raises(refusal):
+        unread.deserialize("present")
 
 
 def test_has_tells_two_keys_of_different_types_apart(backend):

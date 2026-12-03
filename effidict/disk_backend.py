@@ -259,6 +259,14 @@ class DiskBackend(ABC):
     #: nothing has asked to vary it.
     _REOPEN_MODE = "r"
 
+    #: Whether ``close()`` has been called on this instance. A class attribute
+    #: so every instance has one without ``__init__`` or ``__setstate__``
+    #: remembering to set it, and so an unpickled copy -- a new store to the
+    #: process that revives it -- starts open. Only the two backends holding a
+    #: handle consult it: the file-per-key pair open and close a file per
+    #: operation and have nothing to end.
+    _closed = False
+
     def __getstate__(self):
         """Pickle where the store is, not the handle on it.
 
@@ -559,8 +567,15 @@ class SqliteBackend(DiskBackend):
         Absent is not the same as closed: a connection that has been closed
         stays in place and keeps refusing, because a caller closed it on
         purpose and silently reopening would answer a question they had
-        already ended.
+        already ended. Which is what ``_closed`` is for -- the handle cannot
+        carry that on its own. A backend unpickled and never read has no
+        connection to close, so ``close()`` left nothing behind to say it had
+        been called, and the very next read opened the store instead of
+        refusing it: the same two calls, answered one way or the other by
+        whether anything had happened to touch the handle first.
         """
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         if self.__dict__.get("_conn") is None:
             self._conn = self._open()
             self._cursor = self._conn.cursor()
@@ -754,10 +769,13 @@ class SqliteBackend(DiskBackend):
         Through ``__dict__`` rather than the property: a backend that has been
         unpickled and never read has no connection, and opening one here to
         close it would create the WAL sidecars this is meant to clean up.
+        Which is why the flag is set either way: there may be no handle to
+        carry the fact that this store is over.
         """
         conn = self.__dict__.get("_conn")
         if conn is not None:
             conn.close()
+        self._closed = True
 
     def destroy(self):
         """Remove the store, which WAL makes more than one file.
@@ -777,11 +795,22 @@ class SqliteBackend(DiskBackend):
         """
         self.close()
         path = os.fsdecode(self.storage_path)
-        for sidecar in (path + "-wal", path + "-shm"):
-            try:
-                os.remove(sidecar)
-            except FileNotFoundError:
-                pass
+        # Not through a link. SQLite resolves one, so a store opened as
+        # ``alias.db`` keeps its sidecars beside ``real.db``: appending to the
+        # alias names two files this store never created, and removing them
+        # destroys whatever a neighbour happens to have called that. The
+        # target's own sidecars are no better a target, because ``os.remove``
+        # below unlinks the alias and leaves the database standing -- and a
+        # ``-wal`` holds committed transactions until it is checkpointed, so
+        # taking it from a database that survives is how data is lost rather
+        # than merely left behind. Removing the sidecars is only ever right
+        # when the database goes with them.
+        if not os.path.islink(path):
+            for sidecar in (path + "-wal", path + "-shm"):
+                try:
+                    os.remove(sidecar)
+                except FileNotFoundError:
+                    pass
         os.remove(self.storage_path)
 
 
@@ -868,8 +897,14 @@ class Hdf5Backend(DiskBackend):
         An ``h5py.File`` cannot be pickled, so an unpickled instance arrives
         without one and opens it here -- in the process that is about to read.
         A file that has been *closed* stays closed, as with SQLite: a caller
-        ended it deliberately.
+        ended it deliberately, and ``_closed`` is what remembers it, since an
+        instance closed before its first read has no handle to say so. The
+        refusal is h5py's own class for a file that is no longer open, which
+        is also what ``_absent_if_unnameable`` reads as "the handle, not the
+        key" -- so ``has`` refuses here rather than reporting absence.
         """
+        if self._closed:
+            raise ValueError(f"the HDF5 file at {self.storage_path!r} is closed")
         if self.__dict__.get("_file") is None:
             self._file = self._open()
         return self._file
@@ -988,11 +1023,13 @@ class Hdf5Backend(DiskBackend):
         """Close the file. ``h5py`` tolerates a second call.
 
         Through ``__dict__`` rather than the property, so closing a store that
-        was unpickled and never read does not open it first.
+        was unpickled and never read does not open it first -- and the flag is
+        set either way, because that store has no handle to carry the fact.
         """
         handle = self.__dict__.get("_file")
         if handle is not None:
             handle.close()
+        self._closed = True
 
     def destroy(self):
         self.close()
