@@ -174,6 +174,38 @@ def test_the_mode_alone_decides_create_from_open(backend_cls, storage_dir):
         release_store(created)
 
 
+def test_read_only_mode_refuses_a_missing_store(backend_cls, storage_dir):
+    """``"r"`` opens like ``"r+"``. It does not create.
+
+    The read-only mode exists for the store a worker process receives, and a
+    worker's store is the one most able to vanish underneath it: the owning
+    process may have destroyed it, or the path may never have named what the
+    caller thought. Creating one then hands the worker an empty store and lets
+    it answer questions as though it were the parent's -- the failure ``open``
+    exists to prevent, one process further from anyone who could notice.
+
+    The directory is asserted as well as the exception, because the two
+    file-per-key backends fail this by *succeeding*: their open is ``makedirs``,
+    which is content to make what is not there.
+    """
+    path = str(storage_dir / "store")
+
+    with pytest.raises(FileNotFoundError) as refused:
+        backend_cls(path, mode="r")
+
+    # The type alone is not the whole refusal. h5py raises FileNotFoundError
+    # for a missing file by itself, with its own wording, so a backend that
+    # merely let that through would satisfy the type and still answer this one
+    # condition differently from the other three.
+    assert "no store at" in str(refused.value), (
+        f"the refusal does not name the missing store: {refused.value}"
+    )
+
+    assert not os.path.exists(path), (
+        "opening read-only created the store it was asked to read"
+    )
+
+
 def test_temporary_removes_the_path_it_allocated_when_construction_fails(
     backend_cls, tmp_path, monkeypatch
 ):

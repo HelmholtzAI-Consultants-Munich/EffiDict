@@ -245,8 +245,66 @@ class DiskBackend(ABC):
         pick one -- they must not check the path first, because a check and
         the operation that follows it can disagree, and the operation wins. A
         subclass that ignores ``mode`` silently loses both refusals.
+
+        Issue 2.3 added ``"r"``: it opens like ``"r+"``, refusing a missing
+        store, and refuses every write. It exists for the store a worker
+        process receives, and :meth:`__getstate__` is the only thing that
+        selects it.
         """
         self.storage_path = storage_path
+        self.mode = mode
+
+    #: The mode an unpickled backend reopens in. Not a parameter: the
+    #: concurrency model has one writing process and read-only workers, and
+    #: nothing has asked to vary it.
+    _REOPEN_MODE = "r"
+
+    def __getstate__(self):
+        """Pickle where the store is, not the handle on it.
+
+        A live ``sqlite3.Connection`` or ``h5py.File`` cannot be pickled at
+        all, which is what kept those two backends out of a worker process
+        entirely -- joblib failed at dispatch with ``cannot pickle
+        'sqlite3.Connection' object`` before any work started. Sending the path
+        instead means the child opens a handle of its own, which is also the
+        only arrangement that could be correct: a descriptor shared across a
+        fork carries one file offset and one set of locks between two
+        processes that each think they own it.
+
+        Read-only whatever this object was opened as. The parent holds a cache
+        of keys that are not on disk yet, so a child that wrote would be
+        writing underneath an owner that does not know it happened.
+        """
+        return {"storage_path": self.storage_path, "mode": self._REOPEN_MODE}
+
+    def __setstate__(self, state):
+        """Take the path and the mode, and open nothing.
+
+        Lazily because unpickling is not where reading happens. joblib
+        unpickles in whichever process it pleases and may do it more than once
+        per task; opening here would put back the live handle
+        :meth:`__getstate__` just removed, one step later and in a process that
+        may never use it.
+        """
+        self.__dict__.update(state)
+
+    def _refuse_write(self) -> None:
+        """Raise if this store was opened read-only.
+
+        The two file-per-key backends are why this is a check and not a thing
+        left to the layer underneath: their writes are ``open`` and
+        ``os.remove`` on an ordinary directory, which the process is perfectly
+        entitled to do, so nothing below would refuse and the write would land
+        in a store the parent believes it owns. SQLite and HDF5 do refuse on
+        their own, each in its own words and at its own moment; going through
+        here first makes all four say the same thing to a caller whose only
+        clue is that the store arrived from somewhere else.
+        """
+        if self.mode == "r":
+            raise PermissionError(
+                f"{self.storage_path!r} is open read-only: a store reached "
+                "through a worker may be read, not written"
+            )
 
     def _open_directory(self, mode: str) -> None:
         """Make or open the storage directory, honouring ``mode``.
@@ -256,6 +314,10 @@ class DiskBackend(ABC):
         ``makedirs`` without ``exist_ok`` either creates the directory or
         raises, with nothing in between, so two callers racing to ``create``
         the same path cannot both believe they won.
+
+        ``r`` opens by the same rule as ``r+`` -- there is nothing else to do
+        to a directory, and the refusal of writes lives in the write methods,
+        where the two backends sharing this have no handle to hold it.
 
         ``r+`` not creating is the half that matters even with no race at all:
         a check followed by an unconditional ``makedirs`` produces exactly the
@@ -274,7 +336,7 @@ class DiskBackend(ABC):
                         _obstructed_at(self.storage_path)
                     ) from exc
                 raise FileExistsError(_store_already_at(self.storage_path)) from exc
-        elif mode == "r+":
+        elif mode in ("r+", "r"):
             if not _is_directory(self.storage_path):
                 # Something being at the path means that whatever is wrong, it
                 # is not absence. Calling it absence sent the caller to
@@ -458,6 +520,17 @@ class DiskBackend(ABC):
 class SqliteBackend(DiskBackend):
     _STORAGE_IS_DIRECTORY = False
 
+    #: How long a contended statement waits before giving up, in seconds. WAL
+    #: keeps readers off a writer's back, but two writers still serialise, and
+    #: without a timeout that is ``SQLITE_BUSY`` the instant it happens.
+    #:
+    #: Stated rather than inherited, and it currently changes nothing: the
+    #: ``sqlite3`` module's own default is the same five seconds, so a mutant
+    #: that drops this argument survives the whole suite. Kept because the
+    #: value is the store's to choose and a driver default is not a decision
+    #: anyone here made.
+    _BUSY_TIMEOUT_SECONDS = 5.0
+
     def __init__(self, storage_path, mode: str = "a"):
         """Connect, letting the connection itself enforce ``mode``.
 
@@ -467,6 +540,78 @@ class SqliteBackend(DiskBackend):
         it opens an existing database and fails rather than making one.
         """
         super().__init__(storage_path, mode)
+        self._conn = self._open()
+        self._cursor = self._conn.cursor()
+        if mode != "r":
+            self._cursor.execute(
+                "CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, value TEXT)"
+            )
+
+    @property
+    def conn(self):
+        """The connection, opened on first use.
+
+        A connection is the one thing this backend cannot carry across a
+        process boundary, so an unpickled instance arrives without one and
+        makes its own here -- in the process that is about to read through it,
+        rather than in whichever process happened to unpickle it.
+
+        Absent is not the same as closed: a connection that has been closed
+        stays in place and keeps refusing, because a caller closed it on
+        purpose and silently reopening would answer a question they had
+        already ended.
+        """
+        if self.__dict__.get("_conn") is None:
+            self._conn = self._open()
+            self._cursor = self._conn.cursor()
+        return self._conn
+
+    @property
+    def cursor(self):
+        self.conn
+        return self._cursor
+
+    def _connect(self, target, uri: bool = False):
+        """One connection, set up the way every caller here needs it.
+
+        ``check_same_thread=False`` removes the thread-*affinity* refusal:
+        sqlite3 otherwise raises ``ProgrammingError`` on any use of the
+        connection from a thread other than the one that opened it, so a
+        reader thread failed every time with no concurrency involved at all.
+        This does not make the backend thread-*safe* -- serialising writers is
+        the lock in issue 5.1 -- it stops the driver refusing before the
+        question is reached.
+
+        The busy timeout rides on ``connect`` rather than a ``PRAGMA`` after
+        it, which is the same knob reached by one mechanism instead of two, and
+        it applies to read-only connections as well -- a reader is the party
+        most likely to meet a held write lock. WAL and
+        ``synchronous=NORMAL`` only where the store can be written: WAL lets a
+        reader see a consistent snapshot while a writer works, and is durable
+        at ``NORMAL`` to everything short of power loss. They are also settings
+        that write -- ``journal_mode`` lives in the file header -- so asking
+        for them read-only would refuse on any store not already in WAL.
+        """
+        conn = sqlite3.connect(
+            target,
+            uri=uri,
+            check_same_thread=False,
+            timeout=self._BUSY_TIMEOUT_SECONDS,
+        )
+        if self.mode != "r":
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _open(self):
+        """Open the database the way ``mode`` says, and refuse what it says to.
+
+        Separate from ``__init__`` because an unpickled backend has to be able
+        to do this again, in another process, by the same rules -- a reopen
+        that skipped the refusals would answer "empty store" for a path whose
+        store had been removed.
+        """
+        mode = self.mode
         if mode == "w-":
             try:
                 handle = os.open(
@@ -488,15 +633,15 @@ class SqliteBackend(DiskBackend):
                     raise FileExistsError(_obstructed_at(self.storage_path)) from exc
                 raise FileExistsError(_store_already_at(self.storage_path)) from exc
             os.close(handle)
-            self.conn = sqlite3.connect(self.storage_path)
-        elif mode == "r+":
+            return self._connect(self.storage_path)
+        if mode in ("r+", "r"):
             uri = (
                 "file:"
                 + urllib.parse.quote(os.path.abspath(self.storage_path))
-                + "?mode=rw"
+                + ("?mode=rw" if mode == "r+" else "?mode=ro")
             )
             try:
-                self.conn = sqlite3.connect(uri, uri=True)
+                return self._connect(uri, uri=True)
             except sqlite3.OperationalError as exc:
                 # SQLite reports a missing database and one it refuses to open
                 # with the same SQLITE_CANTOPEN and the same message, so the
@@ -507,14 +652,10 @@ class SqliteBackend(DiskBackend):
                 if _exists(self.storage_path):
                     raise
                 raise FileNotFoundError(_no_store_at(self.storage_path)) from exc
-        else:
-            self.conn = sqlite3.connect(self.storage_path)
-        self.cursor = self.conn.cursor()
-        self.cursor.execute(
-            "CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, value TEXT)"
-        )
+        return self._connect(self.storage_path)
 
     def serialize(self, key, value):
+        self._refuse_write()
         json_value = json.dumps(value)
         self.cursor.execute(
             "REPLACE INTO data (key, value) VALUES (?, ?)", (key, json_value)
@@ -529,6 +670,7 @@ class SqliteBackend(DiskBackend):
         raise KeyError(key)
     
     def del_item(self, key):
+        self._refuse_write()
         self.cursor.execute("DELETE FROM data WHERE key=?", (key,))
         self.conn.commit()
 
@@ -596,6 +738,7 @@ class SqliteBackend(DiskBackend):
         return rows - max(nulls - 1, 0)
     
     def load_from_dict(self, dictionary):
+        self._refuse_write()
         with self.conn:
             items_to_insert = [
                 (key, json.dumps(value)) for key, value in dictionary.items()
@@ -606,11 +749,39 @@ class SqliteBackend(DiskBackend):
             )
 
     def close(self) -> None:
-        """Close the connection. ``sqlite3`` tolerates a second call."""
-        self.conn.close()
+        """Close the connection. ``sqlite3`` tolerates a second call.
+
+        Through ``__dict__`` rather than the property: a backend that has been
+        unpickled and never read has no connection, and opening one here to
+        close it would create the WAL sidecars this is meant to clean up.
+        """
+        conn = self.__dict__.get("_conn")
+        if conn is not None:
+            conn.close()
 
     def destroy(self):
-        self.conn.close()
+        """Remove the store, which WAL makes more than one file.
+
+        SQLite deletes the ``-wal`` and ``-shm`` sidecars itself when the last
+        connection closes cleanly, and that covers the ordinary case. It does
+        not cover a second handle on the same path -- the one an unpickled copy
+        opens -- still being open when the database file goes, which leaves the
+        sidecars behind with nothing to belong to. Removed explicitly so
+        "destroy" means the whole store whichever order the handles close in.
+
+        A sidecar has to be *named*, which is the one thing here that cannot
+        take ``storage_path`` as it came: every other use hands it to ``os`` or
+        to the SQLite driver, both of which accept any ``os.PathLike``, so a
+        caller may well have passed a ``Path``. Decoded once rather than
+        assumed to be a string.
+        """
+        self.close()
+        path = os.fsdecode(self.storage_path)
+        for sidecar in (path + "-wal", path + "-shm"):
+            try:
+                os.remove(sidecar)
+            except FileNotFoundError:
+                pass
         os.remove(self.storage_path)
 
 
@@ -620,6 +791,7 @@ class PickleBackend(DiskBackend):
         self._open_directory(mode)
 
     def serialize(self, key, value):
+        self._refuse_write()
         with open(os.path.join(self.storage_path, key), "wb") as f:
             pickle.dump(value, f)
 
@@ -631,6 +803,7 @@ class PickleBackend(DiskBackend):
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             os.remove(os.path.join(self.storage_path, key))
         except FileNotFoundError:
@@ -665,14 +838,51 @@ class Hdf5Backend(DiskBackend):
         This used to be ``"w"`` unconditionally, which truncates: opening an
         existing store destroyed it, so the data was lost by the act of looking
         for it. ``"w-"`` creates and refuses to clobber, ``"r+"`` opens and
-        refuses to create, and ``"a"`` accepts either -- which makes the three
-        classmethods atomic rather than check-then-open.
+        refuses to create, ``"a"`` accepts either -- which makes the three
+        classmethods atomic rather than check-then-open -- and ``"r"`` opens
+        without allowing a write, which is what an unpickled store gets.
+
+        **Across processes this backend is readers-only, and only while
+        nothing writes.** HDF5 has no multi-process consistency story short of
+        SWMR, which this backend does not use: it needs the writer to open the
+        file in SWMR mode and to flush at every point readers may observe, and
+        the readers to reopen to see anything new. Without it, one writer and
+        one reader on the same file produce reads from a half-updated b-tree,
+        which is corruption that reports itself as data. What makes that
+        survivable here is HDF5's own file locking plus the read-only mode an
+        unpickled store carries: a child that opens a file the parent still
+        holds for writing is refused by the library, with an ``OSError`` naming
+        the lock, rather than quietly reading through it. Workers reading a
+        store nobody is writing is the supported arrangement; anything else
+        raises.
         """
         if h5py is None:
             raise ImportError("h5py is required for Hdf5Backend but is not installed.")
         super().__init__(storage_path, mode)
+        self._file = self._open()
+
+    @property
+    def file(self):
+        """The open file, opened on first use.
+
+        An ``h5py.File`` cannot be pickled, so an unpickled instance arrives
+        without one and opens it here -- in the process that is about to read.
+        A file that has been *closed* stays closed, as with SQLite: a caller
+        ended it deliberately.
+        """
+        if self.__dict__.get("_file") is None:
+            self._file = self._open()
+        return self._file
+
+    def _open(self):
+        """Open the file, translating h5py's refusals as ``__init__`` always has.
+
+        Factored out only so an unpickled backend can do it again in another
+        process, by the same rules.
+        """
+        mode = self.mode
         try:
-            self.file = h5py.File(self.storage_path, mode)
+            return h5py.File(self.storage_path, mode)
         except OSError as exc:
             # h5py reports both refusals as a bare OSError. Translated so the
             # four backends are distinguishable by behaviour rather than by
@@ -692,7 +902,7 @@ class Hdf5Backend(DiskBackend):
                 raise FileExistsError(_obstructed_at(self.storage_path)) from exc
             if mode == "w-" and occupied:
                 raise FileExistsError(_store_already_at(self.storage_path)) from exc
-            if mode == "r+" and not occupied:
+            if mode in ("r+", "r") and not occupied:
                 raise FileNotFoundError(_no_store_at(self.storage_path)) from exc
             raise
 
@@ -700,6 +910,7 @@ class Hdf5Backend(DiskBackend):
         """
         Store data and its Python type as an HDF5 attribute.
         """
+        self._refuse_write()
         if key in self.file:
             del self.file[key] 
 
@@ -739,6 +950,7 @@ class Hdf5Backend(DiskBackend):
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             del self.file[key]
         except KeyError:
@@ -773,11 +985,17 @@ class Hdf5Backend(DiskBackend):
         return len(self.file)
     
     def close(self) -> None:
-        """Close the file. ``h5py`` tolerates a second call."""
-        self.file.close()
+        """Close the file. ``h5py`` tolerates a second call.
+
+        Through ``__dict__`` rather than the property, so closing a store that
+        was unpickled and never read does not open it first.
+        """
+        handle = self.__dict__.get("_file")
+        if handle is not None:
+            handle.close()
 
     def destroy(self):
-        self.file.close()
+        self.close()
         os.remove(self.storage_path)
 
 
@@ -790,6 +1008,7 @@ class JSONBackend(DiskBackend):
         return os.path.join(self.storage_path, f"{key}.json")
 
     def serialize(self, key, value):
+        self._refuse_write()
         with open(self._file_path(key), "w") as f:
             json.dump(value, f)
 
@@ -801,6 +1020,7 @@ class JSONBackend(DiskBackend):
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             os.remove(self._file_path(key))
         except FileNotFoundError:

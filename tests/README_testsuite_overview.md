@@ -2653,13 +2653,13 @@ The suite distinguishes:
 
 ### `PICKLABLE_BACKENDS`
 
-Currently contains Pickle and JSON.
+Contains all four since issue 2.3.
 
-SQLite holds a live `sqlite3.Connection`, and HDF5 holds an open file handle, neither of which currently survives pickling.
+SQLite holds a live `sqlite3.Connection` and HDF5 an open `h5py.File`, neither of which can be pickled. What crosses the boundary is the storage path and a read-only mode; the handle is dropped and reopened on first use in the child.
 
 ### `THREAD_AFFINE_BACKENDS`
 
-Currently contains SQLite because its connection can only be used by the thread that created it.
+Empty since issue 2.3 set `check_same_thread=False` on the SQLite connection. Kept as the table the spec reads, so a backend that acquires a thread affinity has somewhere to be declared.
 
 ### `_worker_read()` and `_worker_write()`
 
