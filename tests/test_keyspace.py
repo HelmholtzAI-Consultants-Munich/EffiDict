@@ -20,6 +20,8 @@ import pytest
 
 from effidict import EffiDict, Hdf5Backend, JSONBackend, PickleBackend
 
+from .helpers import SIDECAR_SUFFIXES
+
 #: Keys that exercise the boundary between "key as data" and "key as location".
 KEY_PROBES = {
     "separator": "a/b",
@@ -115,11 +117,21 @@ def _entries_outside(backend):
             break
         current = parent
 
+    # The store's own sidecars are the store. SQLite in WAL mode keeps
+    # ``store.db-wal`` and ``store.db-shm`` beside the database, so without this
+    # every SQLite write would be reported as writing outside its own store.
+    # Exact names, not a prefix match: a key that produced something merely
+    # beginning with the store's name is still an escape.
+    sidecars = {
+        os.path.abspath(sidecar)
+        for sidecar in (store + suffix for suffix in SIDECAR_SUFFIXES)
+    }
+
     outside = []
     for dirpath, dirnames, filenames in os.walk(root):
         for name in list(dirnames) + list(filenames):
             entry = os.path.join(dirpath, name)
-            if _is_inside(entry, store):
+            if _is_inside(entry, store) or os.path.abspath(entry) in sidecars:
                 continue
             if os.path.abspath(entry) in ancestors:
                 continue

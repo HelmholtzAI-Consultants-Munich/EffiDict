@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -34,6 +35,7 @@ import pytest
 
 from effidict import (
     EffiDict,
+    Hdf5Backend,
     JSONBackend,
     LRUPolicy,
     PickleBackend,
@@ -44,20 +46,34 @@ from .conftest import release_store
 from .helpers import (
     HOLD_SECONDS,
     WAIT_SECONDS,
-    xfail_sqlite_held_write,
 )
 
 pytestmark = pytest.mark.stress
 
 REPO_ROOT = str(Path(__file__).resolve().parents[1])
 
-#: Backends that survive a pickle round-trip today. SQLite holds a live
-#: ``sqlite3.Connection`` and HDF5 an open ``h5py.File``, neither of which can be
-#: pickled, so they cannot reach a worker process at all (issue 2.3).
-PICKLABLE_BACKENDS = {PickleBackend, JSONBackend}
+#: Backends that survive a pickle round-trip. All four since issue 2.3: what
+#: crosses the boundary is the path and a read-only mode, and the handle --
+#: a ``sqlite3.Connection`` or an ``h5py.File``, neither of them picklable --
+#: is dropped and reopened in the child.
+PICKLABLE_BACKENDS = {PickleBackend, JSONBackend, SqliteBackend, Hdf5Backend}
 
-#: Backends whose handle is bound to the thread that opened it.
-THREAD_AFFINE_BACKENDS = {SqliteBackend}
+#: Handle types that must never survive a pickle round-trip. Checked by type
+#: rather than by attribute name so a backend that renames its handle does not
+#: quietly stop being checked. ``h5py`` is optional, so its file type joins
+#: only when it is installed.
+LIVE_HANDLE_TYPES: tuple = (sqlite3.Connection, sqlite3.Cursor)
+try:
+    import h5py as _h5py
+except ImportError:  # pragma: no cover - exercised only without h5py
+    pass
+else:
+    LIVE_HANDLE_TYPES += (_h5py.File,)
+
+#: Backends whose handle is bound to the thread that opened it. Empty since
+#: issue 2.3 set ``check_same_thread=False``; kept as the table the spec reads
+#: so a backend that acquires an affinity has somewhere to be declared.
+THREAD_AFFINE_BACKENDS = set()
 
 #: The worker-process specs below all run over the same restricted set: a
 #: backend that cannot be pickled never reaches a worker, so parametrizing over
@@ -235,7 +251,7 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
     )
 
 
-def test_reader_never_observes_a_key_mid_eviction(request, backend_cls, make_dict):
+def test_reader_never_observes_a_key_mid_eviction(backend_cls, make_dict):
     """A reader must never see a key vanish while it is being written out.
 
     Deterministic by construction: the probe blocks *inside* ``serialize`` on an
@@ -262,13 +278,12 @@ def test_reader_never_observes_a_key_mid_eviction(request, backend_cls, make_dic
     times per stress run. The waits below are 10s liveness bounds, the same ones
     used elsewhere in this file, not timing discriminators.
 
-    Backend-scoped rather than blanket since issue 1.2, which made eviction
-    write *then* drop. On SQLite the evicting write still fails with the
-    thread-affinity error, which this probe asserts rather than swallows, so
-    that backend stays red until issue 2.3.
+    Blanket again since issue 2.3. It was backend-scoped for one release:
+    issue 1.2 made eviction write *then* drop, and on SQLite that write failed
+    outright with the thread-affinity error -- the connection was opened on the
+    main thread and the eviction ran on a worker -- which this probe asserts
+    rather than swallows. ``check_same_thread=False`` removed the refusal.
     """
-    xfail_sqlite_held_write(request, backend_cls)
-
     d = make_dict(max_in_memory=2)
     d["k0"] = "v0"
     d["k1"] = "v1"
@@ -437,6 +452,113 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
         for handle in (revived, backend):
             if handle is not None:
                 release_store(handle)
+
+
+def test_a_pickled_backend_carries_no_live_handle(backend_cls, storage_dir):
+    """The path crosses the boundary; the handle is opened on the far side.
+
+    Stronger than "pickling succeeds", which the spec above covers. A handle
+    that survived the trip would be the worse outcome of the two: a descriptor
+    shared across a fork carries one file offset and one set of locks between
+    two processes that each believe they own it, so it would work until two
+    readers moved it under each other. Nothing live is the whole claim.
+
+    Lazily is the other half, and it is the same assertion: nothing is open on
+    arrival, because unpickling is not where reading happens. joblib unpickles
+    wherever it likes and may do it more than once per task.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    revived = None
+    try:
+        backend.serialize("k", "v")
+
+        revived = pickle.loads(pickle.dumps(backend))
+
+        live = sorted(
+            name
+            for name, value in vars(revived).items()
+            if isinstance(value, LIVE_HANDLE_TYPES)
+        )
+        assert not live, f"a live handle crossed the boundary: {live}"
+
+        # And the lazy open, when it does happen, reaches the same store.
+        assert revived.deserialize("k") == "v"
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
+
+
+def test_a_pickled_backend_will_not_write(backend_cls, storage_dir):
+    """A store that arrived from somewhere else is a reader.
+
+    One process owns the store and holds a cache of keys that are not on disk
+    yet, so a child that wrote would be writing underneath an owner that does
+    not know it happened -- and on the two file-per-key backends nothing
+    underneath would stop it, since their writes are ``open`` and
+    ``os.remove`` on a directory the child may well be allowed to write.
+
+    The refusal is asserted for both single-key writes, since a delete corrupts
+    as thoroughly as a write and reaches the store by a different method.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    revived = None
+    try:
+        backend.serialize("k", "v")
+        revived = pickle.loads(pickle.dumps(backend))
+
+        for write in (lambda: revived.serialize("k", "other"),
+                      lambda: revived.del_item("k")):
+            with pytest.raises(PermissionError) as refused:
+                write()
+            assert "read" in str(refused.value).lower(), (
+                f"refusal does not say the store is read-only: {refused.value}"
+            )
+
+        assert backend.deserialize("k") == "v", "the store was written anyway"
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
+
+
+def test_sqlite_is_configured_for_shared_access(storage_dir):
+    """The three settings that make a shared SQLite store usable, read back.
+
+    Asserted rather than assumed because each one is invisible until the moment
+    it is needed: WAL shows only when a reader meets a writer, the busy timeout
+    only when two writers meet. A connection that quietly lost them behaves
+    exactly like one that has them until then, which is the worst time to find
+    out.
+
+    Read off a live connection rather than from the statements that set them --
+    ``journal_mode`` lives in the database file and could have been refused,
+    and the point is what the connection ended up with.
+    """
+    backend = SqliteBackend.create(str(storage_dir / "store.db"))
+    revived = None
+    try:
+        assert backend.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert backend.conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0, (
+            "a contended statement would raise SQLITE_BUSY rather than wait"
+        )
+        # NORMAL is 1. FULL (2) is the default outside WAL and buys durability
+        # WAL already provides short of power loss, at an fsync per commit.
+        assert backend.conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+        # The worker's connection is the one that meets a held write lock, and
+        # it is opened by different code, so it is asserted separately.
+        revived = pickle.loads(pickle.dumps(backend))
+        assert revived.conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
+
+        # Read-only in the connection, not only in the wrapper's own check:
+        # the URI mode is what still refuses if anything reaches past it.
+        with pytest.raises(sqlite3.OperationalError):
+            revived.conn.execute("REPLACE INTO data VALUES ('x', '1')")
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
 
 
 def test_picklable_backend_table_matches_reality(backend_cls, storage_dir):

@@ -248,10 +248,25 @@ def _is_nan(value):
     return isinstance(value, float) and math.isnan(value)
 
 
+#: Files a single-file store may keep beside its own path. SQLite in WAL mode
+#: writes both, and committed data lives in ``-wal`` until a checkpoint -- so a
+#: measurement of the database alone reports a store far smaller than the data
+#: that is in it. Named exactly rather than matched by prefix, so an entry that
+#: merely starts with the store's name is still an entry.
+SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def sidecars_of(path):
+    """The store's own extra files that exist right now, if any."""
+    return [path + suffix for suffix in SIDECAR_SUFFIXES if os.path.exists(path + suffix)]
+
+
 def store_bytes(path):
     """Bytes a backend occupies on disk, whether it stores one file or a tree."""
     if not os.path.isdir(path):
-        return os.path.getsize(path)
+        return os.path.getsize(path) + sum(
+            os.path.getsize(sidecar) for sidecar in sidecars_of(path)
+        )
 
     total = 0
     for dirpath, _, filenames in os.walk(path):
@@ -275,25 +290,3 @@ def store_bytes(path):
 #: wedged.
 HOLD_SECONDS = 120
 WAIT_SECONDS = 10
-
-
-def xfail_sqlite_held_write(request, backend_cls):
-    """Mark the held-open-write probes xfail on SQLite, for a reason of its own.
-
-    Both probes start an evicting write and block it inside ``serialize``. On
-    SQLite that write raises the thread-affinity error instead (issue 2.3), so
-    it never completes and neither probe observes the thing it is about. They
-    assert the writer's outcome rather than swallowing it, which is what makes
-    this a marker and not a skip: once issue 2.3 lands, the strict xfail turns
-    the silence back into a failure.
-    """
-    if backend_cls is SqliteBackend:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    "the evicting write raises the SQLite thread-affinity error, "
-                    "so the held-open write never completes (issue 2.3)"
-                ),
-            )
-        )
