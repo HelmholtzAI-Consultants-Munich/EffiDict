@@ -28,7 +28,6 @@ from .helpers import (
     cached_keys,
     in_cache,
     on_disk,
-    xfail_sqlite_held_write,
 )
 
 FILLER = [f"filler{i}" for i in range(12)]
@@ -190,9 +189,7 @@ def test_clear_removes_from_both_tiers(backend_cls, policy_cls, make_dict):
 # --------------------------------------------------------------------------
 
 
-def test_no_key_is_ever_absent_from_both_tiers(
-    request, backend_cls, policy_cls, make_dict
-):
+def test_no_key_is_ever_absent_from_both_tiers(backend_cls, policy_cls, make_dict):
     """I5. A dirty eviction must write *then* drop, never drop then write.
 
     Blocks inside ``serialize`` and asks for the victim while the write is in
@@ -214,14 +211,12 @@ def test_no_key_is_ever_absent_from_both_tiers(
     The two tier readers touch the cache dict and the backend directly, so they
     observe the gap while it is open.
 
-    Backend-scoped rather than blanket since issue 1.2, which made eviction
-    write *then* drop and closed the gap everywhere. On SQLite the evicting
-    write still fails outright -- the connection is opened on the main thread
-    and the eviction runs on a worker -- which the writer-error assertion below
-    catches, so those seven cases stay red until that lands.
+    Blanket again since issue 2.3. Issue 1.2 made eviction write *then* drop
+    and closed the gap everywhere; on SQLite the evicting write then failed
+    outright -- the connection was opened on the main thread and the eviction
+    ran on a worker -- which the writer-error assertion below catches, so those
+    seven cases were red until ``check_same_thread=False`` removed the refusal.
     """
-    xfail_sqlite_held_write(request, backend_cls)
-
     d = make_dict(max_in_memory=2)
     d["k0"] = "v0"
     d["k1"] = "v1"

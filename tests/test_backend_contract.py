@@ -15,6 +15,7 @@ into an ndarray, and SQLite/JSON return a tuple as a list.
 from __future__ import annotations
 
 import os
+import pickle
 import shutil
 import stat
 from unittest import mock
@@ -697,6 +698,115 @@ def test_has_does_not_report_a_closed_store_as_absent(backend, backend_cls):
 
     with pytest.raises(refusal):
         backend.has("present")
+
+
+def test_close_refuses_the_next_read_however_the_handle_stood(
+    backend, backend_cls
+):
+    """``close()`` ends the store for this instance, handle open or not.
+
+    The lazy handle issue 2.3 introduced opens on first use, and ``close()``
+    recorded itself only by leaving a closed handle behind -- which a backend
+    that was unpickled and never read does not have. So the same two calls,
+    ``close()`` then a read, refused when something had opened the handle first
+    and *opened the store* when nothing had, with the caller given no way to
+    tell which of the two they held.
+
+    The expectation is taken from the arrangement that was already right rather
+    than written as a literal: whatever closing an opened handle refuses with,
+    closing an unopened one has to refuse with too.
+    """
+    if backend_cls not in CLOSE_THE_HANDLE:
+        pytest.skip(f"{backend_cls.__name__} holds no handle to close")
+
+    backend.serialize("present", "a value")
+
+    # Taken before the close, and holding nothing but the path and a mode: this
+    # is the copy a worker process gets, and it has never opened anything.
+    unread = pickle.loads(pickle.dumps(backend))
+
+    backend.close()
+    unread.close()
+
+    try:
+        value = backend.deserialize("present")
+    except Exception as exc:  # noqa: BLE001 - the class is what is being read
+        refusal = type(exc)
+    else:
+        pytest.fail(f"a closed store answered the read with {value!r}")
+
+    with pytest.raises(refusal):
+        unread.deserialize("present")
+
+
+def test_a_pickle_round_trip_does_not_reopen_a_closed_store(backend, backend_cls):
+    """Closing is something done to the store, and a copy is not an undo.
+
+    ``__getstate__`` normalises the *mode* on the way out -- a copy is a reader
+    whatever the original was -- so dropping closure with it looked like the
+    same rule. It is not: the mode is this object's relationship to the store,
+    while having been closed is a thing the caller did. Dropped, ``close()``
+    then a read refused while ``close()``, pickle, read answered -- the same
+    two calls either side of a copy, disagreeing. A worker is handed a store
+    its owner has finished with only by mistake, and answering is the damaging
+    way to meet a mistake.
+    """
+    if backend_cls not in CLOSE_THE_HANDLE:
+        pytest.skip(f"{backend_cls.__name__} holds no handle to close")
+
+    backend.serialize("present", "a value")
+    backend.close()
+
+    revived = pickle.loads(pickle.dumps(backend))
+
+    try:
+        value = backend.deserialize("present")
+    except Exception as exc:  # noqa: BLE001 - the class is what is being read
+        refusal = type(exc)
+    else:
+        pytest.fail(f"a closed store answered the read with {value!r}")
+
+    with pytest.raises(refusal):
+        revived.deserialize("present")
+
+
+def test_a_store_that_vanished_is_not_a_store_of_absent_keys(
+    backend_cls, storage_dir
+):
+    """Removing the store must not read as removing every key from it.
+
+    The reader here is the copy a worker holds: it was handed a path, and the
+    owner can take the store away before the worker's first read -- issue
+    3.1's defect seen from the far end. SQLite and HDF5 notice, because their
+    lazy open is a moment that can refuse. The two file-per-key backends had no
+    such moment, and both of the calls that might have noticed fail silently:
+    ``open`` on a key inside a directory that is gone raises
+    ``FileNotFoundError`` exactly as a missing key does, and ``os.path.isfile``
+    answers ``False`` exactly as a missing key does. So ``deserialize``
+    reported ``KeyError`` and ``has`` reported ``False`` while ``keys()``
+    refused -- one backend giving two answers about a store it cannot read.
+
+    ``keys()`` is the reference, as everywhere since issue 2.2: the expected
+    refusal is taken from what it does rather than written as a literal.
+    """
+    backend = backend_cls.create(str(storage_dir / "store"))
+    backend.serialize("present", "a value")
+
+    reader = pickle.loads(pickle.dumps(backend))
+    backend.destroy()
+
+    try:
+        listing = reader.keys()
+    except Exception as exc:  # noqa: BLE001 - the class is what is being read
+        refusal = type(exc)
+    else:
+        pytest.fail(f"keys() answered {listing!r} for a store that is gone")
+
+    with pytest.raises(refusal):
+        reader.has("present")
+
+    with pytest.raises(refusal):
+        reader.deserialize("present")
 
 
 def test_has_tells_two_keys_of_different_types_apart(backend):

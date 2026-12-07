@@ -37,7 +37,7 @@ import shutil
 
 import pytest
 
-from effidict import EffiDict
+from effidict import EffiDict, SqliteBackend
 
 from .conftest import DEFAULT_POLICY, release_store
 from .helpers import on_disk
@@ -324,6 +324,146 @@ def test_destroy_is_explicit_and_idempotent(backend_cls, storage_dir):
         d.destroy()  # must not raise
     finally:
         _remove(path)
+
+
+def test_destroy_removes_the_store_given_a_path_like_path(backend_cls, storage_dir):
+    """``destroy()`` means the whole store whatever kind of path named it.
+
+    ``storage_path`` is whatever the caller passed, and nothing converts it:
+    three of the four backends hand it straight to ``os``, to ``shutil`` or to
+    h5py, all of which take any ``os.PathLike``, so a caller may reasonably have
+    passed a ``Path``. SQLite is the one that has to *name* a second file -- the
+    WAL sidecars are the database's own name plus a suffix -- and so the one
+    that can forget the path need not be a string. Getting that wrong fails
+    after the handle is already closed, which leaves the store on disk with
+    nothing holding it.
+    """
+    path = storage_dir / "store"  # a Path, deliberately not a str
+    backend = backend_cls(path)
+    backend.serialize("k", "v")
+
+    try:
+        backend.destroy()
+
+        left = sorted(os.listdir(storage_dir))
+        assert not left, f"destroy() left part of the store behind: {left}"
+    finally:
+        _remove(path)
+
+
+def test_destroy_removes_every_file_the_store_is_made_of(storage_dir):
+    """What ``destroy()`` removes and what the suite calls the store are one list.
+
+    SQLite only, since it is the only backend with files beside its own, and
+    ``-journal`` is the one that went missing: WAL mode keeps no rollback
+    journal, so the two obvious suffixes looked like the whole set while
+    ``store_bytes`` and the containment oracle both counted three. A database
+    that was ever in rollback mode, or that was interrupted before the WAL
+    pragma took, leaves one behind -- and by the suite's own definition that
+    journal is part of the store, so destroying the store has to take it.
+
+    Planted after ``close()`` rather than before: SQLite owns ``-wal`` and
+    ``-shm`` while a connection is open and removes them itself on a clean
+    close, so writing them underneath it would be testing SQLite, not this.
+    """
+    backend = SqliteBackend(str(storage_dir / "store.db"))
+    backend.serialize("k", "v")
+    backend.close()
+
+    # Spelled out rather than read from ``SqliteBackend.SIDECAR_SUFFIXES``.
+    # The claim is about what that tuple has to contain, so planting from the
+    # tuple would plant whatever it currently says and pass either way --
+    # measured: dropping ``-journal`` from it left this spec green. These three
+    # are SQLite's own companions to a database file.
+    for suffix in ("-wal", "-shm", "-journal"):
+        (storage_dir / f"store.db{suffix}").write_text("sidecar")
+
+    try:
+        backend.destroy()
+
+        left = sorted(entry.name for entry in storage_dir.iterdir())
+        assert not left, f"destroy() left part of the store behind: {left}"
+    finally:
+        for leftover in storage_dir.iterdir():
+            _remove(leftover)
+
+
+def test_destroy_is_not_stopped_by_a_neighbour_wearing_a_sidecar_name(storage_dir):
+    """A sidecar name occupied by something else must not strand the store.
+
+    The other edge of the same list. ``os.remove`` raises on a directory, and
+    the sweep runs after ``close()`` and before the database file goes -- so a
+    directory called ``store.db-journal`` beside the store left ``destroy()``
+    raising with the database still on disk and nothing holding it open. Only
+    a plain file can be a sidecar SQLite wrote, which is the rule the
+    containment oracle already applies to the same three names.
+    """
+    backend = SqliteBackend(str(storage_dir / "store.db"))
+    backend.serialize("k", "v")
+
+    neighbour = storage_dir / "store.db-journal"
+    neighbour.mkdir()
+
+    try:
+        backend.destroy()
+
+        assert not (storage_dir / "store.db").exists(), (
+            "destroy() left the database behind"
+        )
+        assert neighbour.is_dir(), (
+            "destroy() removed a neighbour it did not write"
+        )
+    finally:
+        for leftover in storage_dir.iterdir():
+            _remove(leftover)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="symlinks need privilege on Windows"
+)
+def test_destroy_through_a_symlink_leaves_the_neighbours_alone(storage_dir):
+    """``destroy()`` may remove the store and nothing else standing beside it.
+
+    SQLite alone, because it is the one backend that names a *neighbouring*
+    file: the WAL sidecars are the database's own name plus a suffix. The name
+    it has to work from is the path the caller gave, and that is not the one
+    the library uses -- SQLite resolves a link, so a store opened as
+    ``alias.db`` keeps its WAL beside ``real.db``. Appending to the alias
+    therefore names two files this store never created, and removes whatever a
+    neighbour happens to have called that.
+
+    What is left standing is deliberate: ``destroy()`` unlinks the path it was
+    given, which is the link, and the target it points at is somebody's
+    decision to have made a link to, not this call's to undo.
+    """
+    real = storage_dir / "real.db"
+    real.touch()
+    alias = storage_dir / "alias.db"
+    alias.symlink_to(real)
+
+    # Not a sidecar. Nothing wrote it but this test, and it is named after the
+    # alias, which is exactly the name SQLite never uses.
+    bystander = storage_dir / "alias.db-wal"
+    bystander.write_text("someone else's file")
+
+    backend = SqliteBackend(str(alias))
+    backend.serialize("k", "v")
+
+    try:
+        backend.destroy()
+
+        assert bystander.exists(), "destroy() removed a file it did not create"
+        assert bystander.read_text() == "someone else's file", (
+            "destroy() overwrote a file it did not create"
+        )
+        assert not os.path.lexists(alias), "destroy() left the link it was given"
+        assert real.exists(), "destroy() removed the link's target"
+    finally:
+        for leftover in storage_dir.iterdir():
+            if leftover.is_symlink():
+                leftover.unlink()
+            else:
+                _remove(leftover)
 
 
 @pytest.mark.xfail(
