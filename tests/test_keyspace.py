@@ -18,7 +18,9 @@ import unicodedata
 
 import pytest
 
-from effidict import Hdf5Backend, JSONBackend, PickleBackend
+from effidict import EffiDict, Hdf5Backend, JSONBackend, PickleBackend, SqliteBackend
+
+from .helpers import SIDECAR_SUFFIXES
 
 #: Keys that exercise the boundary between "key as data" and "key as location".
 KEY_PROBES = {
@@ -115,11 +117,35 @@ def _entries_outside(backend):
             break
         current = parent
 
+    # The store's own sidecars are the store. SQLite in WAL mode keeps
+    # ``store.db-wal`` and ``store.db-shm`` beside the database, so without this
+    # every SQLite write would be reported as writing outside its own store.
+    #
+    # Narrow on three counts, because an exemption is a hole in the one oracle
+    # every containment spec in this file reads. Only SQLite keeps sidecars, so
+    # only SQLite gets the exemption: a Pickle store named ``store`` is a
+    # *directory*, and the key ``../store-wal`` writes a real escape wearing
+    # exactly that name. Only exact names count, never a prefix. And only a
+    # regular file, since a directory or a symlink by that name is not
+    # something SQLite wrote.
+    sidecars = set()
+    if isinstance(backend, SqliteBackend):
+        sidecars = {
+            os.path.abspath(os.fsdecode(store) + suffix)
+            for suffix in SIDECAR_SUFFIXES
+        }
+
     outside = []
     for dirpath, dirnames, filenames in os.walk(root):
         for name in list(dirnames) + list(filenames):
             entry = os.path.join(dirpath, name)
             if _is_inside(entry, store):
+                continue
+            if (
+                os.path.abspath(entry) in sidecars
+                and os.path.isfile(entry)
+                and not os.path.islink(entry)
+            ):
                 continue
             if os.path.abspath(entry) in ancestors:
                 continue
@@ -372,6 +398,51 @@ def test_keys_cannot_write_outside_the_storage_tree(
         shutil.rmtree(sentinel, ignore_errors=True)
 
 
+def test_a_key_the_store_never_held_cannot_delete_a_file_beside_it(
+    backend_cls, policy_cls, probe_backend
+):
+    """Membership decides deletion, so a probe that escapes is a delete that escapes.
+
+    Regression from issue 2.2. ``Store.delete`` refuses a key the store does
+    not have, and that refusal was the only thing standing between a traversal
+    key and an unrelated file: while ``has`` answered from the key listing it
+    could never name one. The point lookup that replaced it joined the key onto
+    the storage path, so ``'../outsider'`` found a real file one level up,
+    membership said yes, and the delete went through. Reproduced against
+    Pickle and JSON; SQLite keeps keys in a column and HDF5 resolves them
+    inside its own file, so neither reached the filesystem.
+
+    Distinct from ``test_keys_cannot_write_outside_the_storage_tree`` above,
+    which is about a key this store *writes*. This one is about a path the
+    store never held at all.
+
+    Refusing such a key outright is issue 7.1's answer and would satisfy this
+    spec too. What must not happen is the file disappearing.
+    """
+    beside_the_store = os.path.dirname(probe_backend.storage_path)
+    outsider = os.path.join(beside_the_store, "outsider")
+    with open(outsider, "w") as handle:
+        handle.write("not the store's")
+    # Both namings, so the spec does not have to know which backend is running.
+    outsider_json = outsider + ".json"
+    with open(outsider_json, "w") as handle:
+        handle.write("not the store's either")
+
+    d = EffiDict(probe_backend, policy_cls(), max_in_memory=4)
+    d["inside"] = "v"
+
+    assert "../outsider" not in d, "a file beside the store answered as a key"
+    with pytest.raises(KeyError):
+        del d["../outsider"]
+
+    assert os.path.exists(outsider), (
+        "deleting a key the store never held removed a file beside it"
+    )
+    assert os.path.exists(outsider_json), (
+        "deleting a key the store never held removed a file beside it"
+    )
+
+
 def test_traversal_key_round_trips(request, backend_cls, probe_backend):
     """``'../escaped'`` is a legal dict key and must round-trip as one key.
 
@@ -424,6 +495,56 @@ def test_key_table_matches_reality(backend_cls, probe_backend, label):
         f"{backend_cls.__name__} / {label}: table says "
         f"{'broken' if expected_broken else 'ok'}, reality says {verdict}"
     )
+
+
+def test_the_oracle_does_not_exempt_an_escape_named_like_a_sidecar(storage_dir):
+    """The sidecar exemption has to be exact, or the oracle stops reporting.
+
+    ``_entries_outside`` ignores ``store-wal`` and ``store-shm`` because SQLite
+    in WAL mode really does keep them beside its database. Nothing else does,
+    and a Pickle store named ``store`` is a directory: the key ``../store-wal``
+    puts a real escape beside it with precisely that name. Waved through, it
+    would not be one escape missed but every containment spec in this file
+    reading an oracle that had been taught to look away.
+    """
+    inner = storage_dir / "inner"
+    inner.mkdir()
+    backend = PickleBackend(str(inner / "store"))
+
+    try:
+        backend.serialize("../store-wal", "v")
+
+        assert _entries_outside(backend) == ["inner/store-wal"], (
+            "an escape named like a SQLite sidecar was exempted from the "
+            "containment check"
+        )
+    finally:
+        shutil.rmtree(inner, ignore_errors=True)
+
+
+def test_the_oracle_exempts_only_a_sidecar_sqlite_could_have_written(storage_dir):
+    """A name is not ownership, in the one direction the exemption allows.
+
+    SQLite's sidecars are plain files beside the database. A *directory* by
+    that name is something else that arrived there, and the point of the
+    exemption is that the store's own files are not escapes -- not that the
+    name is a pass. Pins both halves at once: the two real sidecars are
+    exempted, and the lookalike directory is still reported.
+    """
+    inner = storage_dir / "inner"
+    inner.mkdir()
+    backend = SqliteBackend(str(inner / "store"))
+
+    try:
+        backend.serialize("k", "v")  # forces the WAL sidecars into existence
+        (inner / "store-journal").mkdir()
+
+        assert _entries_outside(backend) == ["inner/store-journal"], (
+            "the exemption covers more, or less, than SQLite's own sidecars"
+        )
+    finally:
+        backend.destroy()
+        shutil.rmtree(inner, ignore_errors=True)
 
 
 def test_traversal_escape_table_matches_reality(backend_cls, probe_backend):

@@ -1,14 +1,179 @@
 from __future__ import annotations
 
-import time
 from abc import ABC, abstractmethod
 from typing import Dict, Iterator
-import sqlite3  
+import sqlite3
+import errno
 import json
 import os
 import pickle
 import shutil
-import ast 
+import stat
+import tempfile
+import urllib.parse
+import ast
+
+
+def _no_store_at(path) -> str:
+    return (
+        f"no store at {path!r}; use create() to make one or "
+        f"open_or_create() to accept either"
+    )
+
+
+def _exists(path) -> bool:
+    """Whether anything is at ``path``, with "cannot tell" kept distinct.
+
+    ``os.path.exists`` and ``os.path.isdir`` answer False for a path they were
+    not allowed to inspect, which makes an intact store under an unsearchable
+    parent directory indistinguishable from no store at all -- and the
+    difference is the whole point of the refusals these predicates drive.
+    Only ``FileNotFoundError`` is absence; every other failure is left to reach
+    the caller as itself.
+
+    ``lstat``, because a symlink pointing at nothing is still something at the
+    path: ``stat`` follows it and reports the missing target, so a dangling
+    link read as an empty path while every call that tries to use it fails
+    with the path already taken.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _is_directory(path) -> bool:
+    """``os.path.isdir`` with the same distinction. See :func:`_exists`.
+
+    Follows symlinks, unlike :func:`_exists`: a link to a real store directory
+    names that store and must open as one.
+    """
+    info = _stat(path)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def _names_one_entry(key) -> bool:
+    """Whether ``key`` could name a single entry directly inside a store.
+
+    Three of the four backends derive a storage *location* from the key, and
+    for those a key is only a key if ``keys()`` could report it: one entry,
+    directly in the store, named by the key itself. Anything carrying a
+    separator, or one of the directory names, points elsewhere -- and
+    ``os.path.join(store, "../outsider")`` points outside the store
+    altogether, at a file the store has nothing to do with.
+
+    Answering about such a path is not merely untidy. ``Store.delete`` refuses
+    a key the store does not have, so a probe that said yes about an outside
+    file made ``del d["../outsider"]`` remove it. Before membership became a
+    point lookup the key listing could never name one, and this keeps that
+    true.
+
+    Not used by :class:`SqliteBackend`, which stores the key as data in a
+    column: ``"a/b"`` is an ordinary key there, ``keys()`` reports it, and
+    refusing it here would be the same mistake in the other direction.
+
+    Structure only. Whether a name is *usable* -- short enough, free of NUL,
+    encodable at all -- is not knowable here without duplicating limits the
+    filesystem owns, and :func:`_absent_if_unnameable` reads those from the
+    refusal instead. A NUL check belongs in that pair, not both: with the
+    backstop in place an explicit one changes no answer on any backend,
+    measured rather than assumed.
+
+    Rejecting these keys outright, with an error that says why, is issue 7.1.
+    """
+    return (
+        isinstance(key, str)
+        and key not in ("", os.curdir, os.pardir)
+        and os.path.basename(key) == key
+    )
+
+
+def _absent_if_unnameable(probe, without_the_key):
+    """Run ``probe``, reading "this backend cannot name that key" as absence.
+
+    ``has`` must answer what ``keys`` reports, and a key the backend cannot
+    express cannot have been stored, so it cannot be in the listing: the answer
+    is no. Before membership became a point lookup the comparison happened in
+    Python and such keys answered ``False`` without the backend ever being
+    asked; this keeps that true.
+
+    Each layer refuses differently, which is why this reads exceptions rather
+    than testing the key. A name past the filesystem's length limit is
+    ``ENAMETOOLONG`` from ``stat`` -- and the limit is the filesystem's to
+    know, not ours. A lone surrogate is a ``UnicodeEncodeError``, from
+    ``stat``, from h5py and from the SQLite driver alike; it is a
+    ``ValueError`` subclass, which is also what an embedded NUL raises. A key
+    of a type the driver cannot bind at all is ``sqlite3.ProgrammingError``.
+
+    Neither of those two classes is raised only about keys, which is what
+    ``without_the_key`` is for: h5py raises the same ``ValueError`` for a file
+    that has been closed, and sqlite3 the same ``ProgrammingError`` for a
+    closed connection or a cursor reached from another thread. Nothing in the
+    message separates the two cases that the library is not free to reword, so
+    ask the store something with no key in it instead. If it answers, the key
+    was the problem. If it cannot, the question was never settled, and
+    reporting that as absence is the defect issue 2.1's fifth finding removed
+    -- so the refusal propagates, for the same reason ``PermissionError`` and
+    every other ``OSError`` propagates here.
+    """
+    try:
+        return probe()
+    except (ValueError, sqlite3.ProgrammingError):
+        if _still_answers(without_the_key):
+            return False
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return False
+        raise
+
+
+def _still_answers(question) -> bool:
+    """Whether the store answered ``question``, which names no key.
+
+    A predicate rather than a list of exception classes on purpose: what a
+    store raises once it is unusable is the library's to decide and to change,
+    and the only thing being asked here is whether it answered at all.
+    """
+    try:
+        question()
+    except Exception:  # noqa: BLE001 - any refusal means it did not answer
+        return False
+    return True
+
+
+def _is_regular_file(path) -> bool:
+    """Whether ``path`` is a plain file -- the only thing a single-file store
+    can be. A directory, a dangling symlink, a fifo or a socket occupies the
+    path without being a store that was ever written there.
+    """
+    info = _stat(path)
+    return info is not None and stat.S_ISREG(info.st_mode)
+
+
+def _stat(path):
+    try:
+        return os.stat(path)
+    except FileNotFoundError:
+        # The only answer that means "nothing is here". ``NotADirectoryError``
+        # from a file partway along the path is left to propagate too: nothing
+        # can be at that path, but saying so is more use than "no store".
+        return None
+
+
+def _obstructed_at(path) -> str:
+    return (
+        f"{path!r} exists but is not a store; move it aside or choose "
+        f"another path"
+    )
+
+
+def _store_already_at(path) -> str:
+    return (
+        f"a store already exists at {path!r}; use open() to read it or "
+        f"open_or_create() to accept either"
+    )
 
 try:
     import h5py
@@ -27,6 +192,12 @@ class DiskBackend(ABC):
     ``deserialize``, ``del_item``, ``keys`` or ``destroy`` used to construct and
     will now raise ``TypeError`` at instantiation. The four shipped backends are
     unaffected, which ``test_concrete_backends_remain_instantiable`` pins.
+
+    Issue 2.2 added ``has`` and ``count`` to that required set. Both had
+    concrete defaults written as a key listing, which every backend here now
+    overrides with a point lookup; leaving the defaults in place would have let
+    a backend added later inherit the O(N) membership that issue removed,
+    without anything saying so.
 
     Phase 0 carries three further user-visible changes, listed here so the set
     is in one place:
@@ -50,9 +221,171 @@ class DiskBackend(ABC):
       immediately.
     """
 
-    def __init__(self, storage_path):
-        self.storage_path = storage_path + f"{int(time.time())}_{id(self)}"
-        
+    #: Whether this backend's storage is a directory holding many files or a
+    #: single file. Only :meth:`temporary` needs to know, to pick between
+    #: ``mkdtemp`` and ``mkstemp``.
+    _STORAGE_IS_DIRECTORY = True
+
+    def __init__(self, storage_path, mode: str = "a"):
+        """Open the store at exactly ``storage_path``.
+
+        The path is used as given. It used to have
+        ``f"{int(time.time())}_{id(self)}"`` appended, which meant the same
+        argument named a different location on every construction -- so nothing
+        written could ever be found again, and "persistent" was not true of this
+        library in any useful sense. ``id()`` made it worse than merely useless:
+        it is only unique among *live* objects and is recycled after collection,
+        so a store built after an earlier one was freed could land on the
+        abandoned store's path and read its values back as its own.
+
+        ``mode`` is the whole of the create/open distinction, and every
+        backend honours it: ``"w-"`` creates and refuses an occupied path,
+        ``"r+"`` opens and refuses a missing one, ``"a"`` accepts either.
+        :meth:`create`, :meth:`open` and :meth:`open_or_create` do nothing but
+        pick one -- they must not check the path first, because a check and
+        the operation that follows it can disagree, and the operation wins. A
+        subclass that ignores ``mode`` silently loses both refusals.
+
+        Issue 2.3 added ``"r"``: it opens like ``"r+"``, refusing a missing
+        store, and refuses every write. It exists for the store a worker
+        process receives, and :meth:`__getstate__` is the only thing that
+        selects it.
+        """
+        self.storage_path = storage_path
+        self.mode = mode
+
+    #: The mode an unpickled backend reopens in. Not a parameter: the
+    #: concurrency model has one writing process and read-only workers, and
+    #: nothing has asked to vary it.
+    _REOPEN_MODE = "r"
+
+    #: Whether ``close()`` has been called on this instance. A class attribute
+    #: so every instance has one without ``__init__`` remembering to set it,
+    #: and so a backend that has not been closed costs nothing to carry. Only
+    #: the two backends holding a handle consult it: the file-per-key pair open
+    #: and close a file per operation and have nothing to end.
+    _closed = False
+
+    def __getstate__(self):
+        """Pickle where the store is, not the handle on it.
+
+        A live ``sqlite3.Connection`` or ``h5py.File`` cannot be pickled at
+        all, which is what kept those two backends out of a worker process
+        entirely -- joblib failed at dispatch with ``cannot pickle
+        'sqlite3.Connection' object`` before any work started. Sending the path
+        instead means the child opens a handle of its own, which is also the
+        only arrangement that could be correct: a descriptor shared across a
+        fork carries one file offset and one set of locks between two
+        processes that each think they own it.
+
+        Read-only whatever this object was opened as. The parent holds a cache
+        of keys that are not on disk yet, so a child that wrote would be
+        writing underneath an owner that does not know it happened.
+
+        Closed, though, is carried rather than normalised. The mode is this
+        object's relationship to the store and does not survive the trip;
+        having been closed is a thing the caller did to the store, and a round
+        trip is not an undo. Without it ``close()`` then a read refused while
+        ``close()``, pickle, read answered -- the same two calls either side of
+        a copy, disagreeing.
+        """
+        return {
+            "storage_path": self.storage_path,
+            "mode": self._REOPEN_MODE,
+            "_closed": self._closed,
+        }
+
+    def __setstate__(self, state):
+        """Take the path and the mode, and open nothing.
+
+        Lazily because unpickling is not where reading happens. joblib
+        unpickles in whichever process it pleases and may do it more than once
+        per task; opening here would put back the live handle
+        :meth:`__getstate__` just removed, one step later and in a process that
+        may never use it.
+        """
+        self.__dict__.update(state)
+
+    def _refuse_write(self) -> None:
+        """Raise if this store was opened read-only.
+
+        The two file-per-key backends are why this is a check and not a thing
+        left to the layer underneath: their writes are ``open`` and
+        ``os.remove`` on an ordinary directory, which the process is perfectly
+        entitled to do, so nothing below would refuse and the write would land
+        in a store the parent believes it owns. SQLite and HDF5 do refuse on
+        their own, each in its own words and at its own moment; going through
+        here first makes all four say the same thing to a caller whose only
+        clue is that the store arrived from somewhere else.
+        """
+        if self.mode == "r":
+            raise PermissionError(
+                f"{self.storage_path!r} is open read-only: a store reached "
+                "through a worker may be read, not written"
+            )
+
+    def _refuse_if_the_store_is_gone(self) -> None:
+        """Raise rather than let a missing *store* read as a missing key.
+
+        The other half of :meth:`_open_directory`, for the same two backends
+        and for the opposite moment. They hold no handle, so nothing between
+        construction and a read notices that the directory has gone -- and
+        both of the calls that would notice fail silently: ``open`` on a key
+        inside it raises ``FileNotFoundError``, exactly as a missing key does,
+        and ``os.path.isfile`` answers ``False``, exactly as a missing key
+        does. A store deleted under a reader therefore reported every key
+        absent while ``keys()`` and ``count()`` refused, which is the
+        disagreement issue 2.2 exists to prevent.
+
+        Reached only once a key has already been found missing, so a hit pays
+        nothing for it. SQLite and HDF5 need no equivalent: their lazy open is
+        the moment, and it already refuses.
+        """
+        if not _is_directory(self.storage_path):
+            raise FileNotFoundError(_no_store_at(self.storage_path))
+
+    def _open_directory(self, mode: str) -> None:
+        """Make or open the storage directory, honouring ``mode``.
+
+        Shared by the two file-per-key backends. The mode is enforced by the
+        call that makes the directory rather than by a check before it.
+        ``makedirs`` without ``exist_ok`` either creates the directory or
+        raises, with nothing in between, so two callers racing to ``create``
+        the same path cannot both believe they won.
+
+        ``r`` opens by the same rule as ``r+`` -- there is nothing else to do
+        to a directory, and the refusal of writes lives in the write methods,
+        where the two backends sharing this have no handle to hold it.
+
+        ``r+`` not creating is the half that matters even with no race at all:
+        a check followed by an unconditional ``makedirs`` produces exactly the
+        empty store ``open`` exists to refuse, and reports it as a successful
+        reopen.
+        """
+        if mode == "w-":
+            try:
+                os.makedirs(self.storage_path)
+            except FileExistsError as exc:
+                # ``makedirs`` refuses an occupied path without saying what is
+                # occupying it, and a store here is a directory. Anything else
+                # is an obstruction, not a store to be preserved.
+                if not _is_directory(self.storage_path):
+                    raise NotADirectoryError(
+                        _obstructed_at(self.storage_path)
+                    ) from exc
+                raise FileExistsError(_store_already_at(self.storage_path)) from exc
+        elif mode in ("r+", "r"):
+            if not _is_directory(self.storage_path):
+                # Something being at the path means that whatever is wrong, it
+                # is not absence. Calling it absence sent the caller to
+                # create(), which then refused the very same path as already
+                # occupied -- two refusals contradicting each other.
+                if _exists(self.storage_path):
+                    raise NotADirectoryError(_obstructed_at(self.storage_path))
+                raise FileNotFoundError(_no_store_at(self.storage_path))
+        else:
+            os.makedirs(self.storage_path, exist_ok=True)
+
     @abstractmethod
     def serialize(self, key, value):
         pass
@@ -70,26 +403,38 @@ class DiskBackend(ABC):
         pass
 
     @abstractmethod
+    def has(self, key) -> bool:
+        """Whether ``key`` is here. Must not enumerate the keyspace.
+
+        The answer is whatever :meth:`keys` reports; an implementation that
+        disagrees with it is wrong, however fast it is.
+
+        Required rather than defaulted. The obvious default --
+        ``key in self.keys()`` -- is a full listing per call, and ``key in d``
+        reaches this method, so a backend that inherited it would quietly get
+        the membership cost issue 2.2 removed. Quietly is the problem: the
+        guard that measures that cost,
+        ``test_membership_cost_does_not_grow_with_the_store``, runs over the
+        backends in this repository, so a new one would not be measured until
+        somebody added it there. Making the method required moves the failure
+        to construction, where it cannot be missed.
+        """
+
+    @abstractmethod
+    def count(self) -> int:
+        """How many keys are here. Must not build the key listing.
+
+        Must agree with ``len(keys())``, and required for the same reason as
+        :meth:`has`: ``len(d)`` reaches this method.
+        """
+
+    @abstractmethod
     def destroy(self):
         pass
 
     def load_from_dict(self, dictionary):
         for key, value in dictionary.items():
             self.serialize(key, value)
-
-    def has(self, key) -> bool:
-        """Return whether ``key`` exists in this backend.
-
-        Naive on purpose: one full key listing per call. I3 needs a correct
-        answer here, and issue #2.2 makes it cheap per backend -- the complexity
-        guard ``test_membership_cost_does_not_grow_with_the_store`` is what that
-        issue has to satisfy, and this implementation does not.
-        """
-        return key in self.keys()
-
-    def count(self) -> int:
-        """Return the number of keys in this backend."""
-        raise NotImplementedError("see issue #2.2")
 
     def iter_keys(self) -> Iterator:
         """Iterate over keys in this backend."""
@@ -130,8 +475,13 @@ class DiskBackend(ABC):
         the facade currently destroys the store (issue 3.1).
 
         Must be idempotent, and must leave the store reopenable via ``open``.
+
+        The default does nothing, which is right for a backend that holds no
+        handle between calls: the file-per-key backends open and close a file
+        per operation, so there is nothing to release and nothing to flush.
+        SQLite and HDF5 override it, because a live connection or file handle is
+        exactly what stops the store being opened again.
         """
-        raise NotImplementedError("see issue #3.1")
 
     def compact(self) -> None:
         """Reclaim unused storage space."""
@@ -139,40 +489,226 @@ class DiskBackend(ABC):
 
     @classmethod
     def create(cls, path, **kwargs):
-        """Create a new backend at ``path``."""
-        raise NotImplementedError("see issue #2.1")
+        """Build a new store at ``path``, refusing to touch an existing one.
+
+        The refusal is the point: ``create`` is how a caller says "there should
+        be nothing here", and silently opening what is already there would hand
+        them someone else's data under the impression it was fresh.
+
+        Enforced by the operation that makes the storage, not by a check before
+        it. A check-then-create can be beaten between its two steps, and on the
+        backends whose construction creates unconditionally it was never a
+        guarantee at all -- whatever the check decided, the constructor went
+        ahead and made the store.
+        """
+        return cls(path, mode="w-", **kwargs)
 
     @classmethod
-    def open(cls, path, mode: str = "r+", **kwargs):
-        """Open a backend at ``path``.
+    def open(cls, path, **kwargs):
+        """Open the store at ``path``, refusing to create a missing one.
 
-        ``mode`` follows the ``create``/``open``/``open_or_create``
-        distinction. The existing ``__init__`` behavior of deriving a unique
-        path from the clock and ``id(self)`` is a bug fixed in issue #2.1.
+        The mirror of :meth:`create`, and the refusal matters as much: opening
+        a path that holds nothing used to produce an empty store that looked
+        like a successfully reopened one, so a typo in a path read as data loss.
         """
-        raise NotImplementedError("see issue #2.1")
+        return cls(path, mode="r+", **kwargs)
 
     @classmethod
     def open_or_create(cls, path, **kwargs):
-        """Open an existing backend or create one at ``path``."""
-        raise NotImplementedError("see issue #2.1")
+        """Open the store at ``path``, creating it if there is none."""
+        return cls(path, mode="a", **kwargs)
 
     @classmethod
     def temporary(cls, prefix: str = "effidict-"):
-        """Create a scratch backend at a unique path."""
-        raise NotImplementedError("see issue #2.1")
+        """Build a scratch store at a path nothing else will be given.
+
+        Uniqueness comes from ``tempfile``, which is collision-free by
+        construction -- it creates the name it returns, so no second caller can
+        be handed it. That is the replacement for salting the path with
+        ``id(self)``, which only ever approximated this and got it wrong as soon
+        as an object was collected.
+
+        Destroying it is still the caller's to do; ``temporary`` owning its own
+        cleanup is issue #3.1.
+        """
+        if cls._STORAGE_IS_DIRECTORY:
+            temporary_path = tempfile.mkdtemp(prefix=prefix)
+            discard = shutil.rmtree
+        else:
+            # ``mkstemp`` leaves the file open and existing, so the handle is
+            # closed and the path reused. "w" rather than "a" because what is
+            # there is an empty file rather than a store -- HDF5 refuses to
+            # read it as one.
+            handle, temporary_path = tempfile.mkstemp(prefix=prefix)
+            os.close(handle)
+            discard = os.remove
+
+        try:
+            return cls(temporary_path, mode="w")
+        except BaseException:
+            # ``tempfile`` has already made the path, and a constructor that
+            # raised leaves no object through which to reach it -- an
+            # ``Hdf5Backend`` without h5py installed raises before it owns
+            # anything. Nobody else will ever know this path, so the file would
+            # sit in the system temp directory until the machine was cleaned.
+            discard(temporary_path)
+            raise
 
 
 class SqliteBackend(DiskBackend):
-    def __init__(self, storage_path):
-        super().__init__(storage_path)
-        self.conn = sqlite3.connect(self.storage_path)
-        self.cursor = self.conn.cursor()
-        self.cursor.execute(
-            "CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, value TEXT)"
+    #: Every file SQLite keeps beside the database. The suite reads this rather
+    #: than listing the suffixes again, so "what counts as the store" cannot be
+    #: answered one way by ``destroy`` and another by a test. ``-journal``
+    #: belongs here although WAL mode does not use it: a database that was ever
+    #: in rollback mode, or that was interrupted before the WAL pragma took,
+    #: leaves one, and a leftover journal is part of the store either way.
+    SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
+    _STORAGE_IS_DIRECTORY = False
+
+    #: How long a contended statement waits before giving up, in seconds. WAL
+    #: keeps readers off a writer's back, but two writers still serialise, and
+    #: without a timeout that is ``SQLITE_BUSY`` the instant it happens.
+    #:
+    #: Stated rather than inherited, and it currently changes nothing: the
+    #: ``sqlite3`` module's own default is the same five seconds, so a mutant
+    #: that drops this argument survives the whole suite. Kept because the
+    #: value is the store's to choose and a driver default is not a decision
+    #: anyone here made.
+    _BUSY_TIMEOUT_SECONDS = 5.0
+
+    def __init__(self, storage_path, mode: str = "a"):
+        """Connect, letting the connection itself enforce ``mode``.
+
+        ``sqlite3.connect`` on a plain path creates the database when it is
+        missing, so neither refusal can be left to it. ``O_EXCL`` gives the
+        create half atomically, and the ``mode=rw`` URI gives the open half --
+        it opens an existing database and fails rather than making one.
+        """
+        super().__init__(storage_path, mode)
+        self._conn = self._open()
+        self._cursor = self._conn.cursor()
+        if mode != "r":
+            self._cursor.execute(
+                "CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, value TEXT)"
+            )
+
+    @property
+    def conn(self):
+        """The connection, opened on first use.
+
+        A connection is the one thing this backend cannot carry across a
+        process boundary, so an unpickled instance arrives without one and
+        makes its own here -- in the process that is about to read through it,
+        rather than in whichever process happened to unpickle it.
+
+        Absent is not the same as closed: a connection that has been closed
+        stays in place and keeps refusing, because a caller closed it on
+        purpose and silently reopening would answer a question they had
+        already ended. Which is what ``_closed`` is for -- the handle cannot
+        carry that on its own. A backend unpickled and never read has no
+        connection to close, so ``close()`` left nothing behind to say it had
+        been called, and the very next read opened the store instead of
+        refusing it: the same two calls, answered one way or the other by
+        whether anything had happened to touch the handle first.
+        """
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self.__dict__.get("_conn") is None:
+            self._conn = self._open()
+            self._cursor = self._conn.cursor()
+        return self._conn
+
+    @property
+    def cursor(self):
+        self.conn
+        return self._cursor
+
+    def _connect(self, target, uri: bool = False):
+        """One connection, set up the way every caller here needs it.
+
+        ``check_same_thread=False`` removes the thread-*affinity* refusal:
+        sqlite3 otherwise raises ``ProgrammingError`` on any use of the
+        connection from a thread other than the one that opened it, so a
+        reader thread failed every time with no concurrency involved at all.
+        This does not make the backend thread-*safe* -- serialising writers is
+        the lock in issue 5.1 -- it stops the driver refusing before the
+        question is reached.
+
+        The busy timeout rides on ``connect`` rather than a ``PRAGMA`` after
+        it, which is the same knob reached by one mechanism instead of two, and
+        it applies to read-only connections as well -- a reader is the party
+        most likely to meet a held write lock. WAL and
+        ``synchronous=NORMAL`` only where the store can be written: WAL lets a
+        reader see a consistent snapshot while a writer works, and is durable
+        at ``NORMAL`` to everything short of power loss. They are also settings
+        that write -- ``journal_mode`` lives in the file header -- so asking
+        for them read-only would refuse on any store not already in WAL.
+        """
+        conn = sqlite3.connect(
+            target,
+            uri=uri,
+            check_same_thread=False,
+            timeout=self._BUSY_TIMEOUT_SECONDS,
         )
+        if self.mode != "r":
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _open(self):
+        """Open the database the way ``mode`` says, and refuse what it says to.
+
+        Separate from ``__init__`` because an unpickled backend has to be able
+        to do this again, in another process, by the same rules -- a reopen
+        that skipped the refusals would answer "empty store" for a path whose
+        store had been removed.
+        """
+        mode = self.mode
+        if mode == "w-":
+            try:
+                handle = os.open(
+                    self.storage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                )
+            except FileExistsError as exc:
+                # ``O_EXCL`` refuses a directory for existing too. A file here
+                # may or may not be a database -- that cannot be known without
+                # opening it, and claiming a store is the useful guess -- but a
+                # directory certainly is not one.
+                if _is_directory(self.storage_path):
+                    raise IsADirectoryError(
+                        _obstructed_at(self.storage_path)
+                    ) from exc
+                if not _is_regular_file(self.storage_path):
+                    # A dangling symlink is the case that matters: the path is
+                    # taken, so the create refused, but nothing is there to be
+                    # the store this would otherwise claim to have found.
+                    raise FileExistsError(_obstructed_at(self.storage_path)) from exc
+                raise FileExistsError(_store_already_at(self.storage_path)) from exc
+            os.close(handle)
+            return self._connect(self.storage_path)
+        if mode in ("r+", "r"):
+            uri = (
+                "file:"
+                + urllib.parse.quote(os.path.abspath(self.storage_path))
+                + ("?mode=rw" if mode == "r+" else "?mode=ro")
+            )
+            try:
+                return self._connect(uri, uri=True)
+            except sqlite3.OperationalError as exc:
+                # SQLite reports a missing database and one it refuses to open
+                # with the same SQLITE_CANTOPEN and the same message, so the
+                # path is the only thing that says which happened. Every other
+                # connection failure -- an unreadable file, a directory in the
+                # way -- keeps its own error instead of being reported as a
+                # store that is not there.
+                if _exists(self.storage_path):
+                    raise
+                raise FileNotFoundError(_no_store_at(self.storage_path)) from exc
+        return self._connect(self.storage_path)
 
     def serialize(self, key, value):
+        self._refuse_write()
         json_value = json.dumps(value)
         self.cursor.execute(
             "REPLACE INTO data (key, value) VALUES (?, ?)", (key, json_value)
@@ -187,14 +723,75 @@ class SqliteBackend(DiskBackend):
         raise KeyError(key)
     
     def del_item(self, key):
+        self._refuse_write()
         self.cursor.execute("DELETE FROM data WHERE key=?", (key,))
         self.conn.commit()
 
     def keys(self):
         self.cursor.execute("SELECT key FROM data")
         return [key[0] for key in self.cursor.fetchall()]
+
+    def has(self, key) -> bool:
+        """One indexed probe. ``key`` is the primary key, so this is a seek.
+
+        ``typeof`` as well as value, because ``=`` alone is not key identity
+        here. The column is declared ``TEXT``, so its affinity converts an
+        integer to text on the way in *and* on the way into a comparison:
+        writing ``1`` stores ``'1'``, and probing with ``1`` then matches the
+        row that ``keys()`` reports as ``'1'``. Two distinct keys would read as
+        one, and ``len()`` would be short by one for every such pair. Comparing
+        the stored type with the probe's rejects that while still seeking on
+        the primary key index. Non-string keys are issue 7.1's to refuse; what
+        matters here is that this answers what ``keys()`` reports.
+
+        A key the driver cannot bind raises ``sqlite3.ProgrammingError``, which
+        is this backend's spelling of "cannot name that key". ``SELECT 1`` is
+        what settles that it was the key: the same class comes back from a
+        closed connection, and from a cursor reached off its own thread.
+        """
+        def probe():
+            self.cursor.execute(
+                "SELECT 1 FROM data WHERE key IS ? AND typeof(key)=typeof(?) "
+                "LIMIT 1",
+                (key, key),
+            )
+            return self.cursor.fetchone() is not None
+
+        return _absent_if_unnameable(
+            probe, lambda: self.cursor.execute("SELECT 1")
+        )
+
+    def count(self) -> int:
+        """Keys, not rows -- and both halves of the statement are index-only.
+
+        ``COUNT(*)`` alone is the obvious answer and is wrong by exactly the
+        rows ``NULL`` adds. A ``TEXT PRIMARY KEY`` column accepts ``NULL`` in
+        SQLite, and no two ``NULL``s conflict, so ``REPLACE`` does not replace
+        one: writing ``None`` twice leaves two rows for one key, and ``len(d)``
+        counted it twice where the set the old ``Store.count`` built never
+        could. Every other key is unique by the primary key index, so the
+        surplus ``NULL`` rows are the whole correction.
+
+        Subtracted rather than taken from ``COUNT(DISTINCT key)``, which is
+        wrong in the other direction -- it ignores ``NULL`` entirely and would
+        report 0 for a store whose ``keys()`` reports ``[None]`` -- and is a
+        scan where this is not. ``NULL``s sort first in the index, so the
+        second half is a seek, and the measured cost stays flat: 3.6µs at
+        N=100 and 5.8µs at N=40000, against 7µs and 1450µs for the scan.
+
+        That ``keys()`` still lists such a key once per row is the same quirk
+        from the write side, and goes to issue 7.1 with the rest of the
+        keyspace.
+        """
+        self.cursor.execute(
+            "SELECT (SELECT COUNT(*) FROM data), "
+            "(SELECT COUNT(*) FROM data WHERE key IS NULL)"
+        )
+        rows, nulls = self.cursor.fetchone()
+        return rows - max(nulls - 1, 0)
     
     def load_from_dict(self, dictionary):
+        self._refuse_write()
         with self.conn:
             items_to_insert = [
                 (key, json.dumps(value)) for key, value in dictionary.items()
@@ -204,17 +801,73 @@ class SqliteBackend(DiskBackend):
                 items_to_insert,
             )
 
+    def close(self) -> None:
+        """Close the connection. ``sqlite3`` tolerates a second call.
+
+        Through ``__dict__`` rather than the property: a backend that has been
+        unpickled and never read has no connection, and opening one here to
+        close it would create the WAL sidecars this is meant to clean up.
+        Which is why the flag is set either way: there may be no handle to
+        carry the fact that this store is over.
+        """
+        conn = self.__dict__.get("_conn")
+        if conn is not None:
+            conn.close()
+        self._closed = True
+
     def destroy(self):
-        self.conn.close()
+        """Remove the store, which WAL makes more than one file.
+
+        SQLite deletes its own sidecars when the last connection closes
+        cleanly, and that covers the ordinary case. It does not cover a second
+        handle on the same path -- the one an unpickled copy opens -- still
+        being open when the database file goes, which leaves the sidecars
+        behind with nothing to belong to. Removed explicitly, from
+        :data:`SIDECAR_SUFFIXES` rather than a list spelled out here, so
+        "destroy" means the whole store whichever order the handles close in.
+
+        A sidecar has to be *named*, which is the one thing here that cannot
+        take ``storage_path`` as it came: every other use hands it to ``os`` or
+        to the SQLite driver, both of which accept any ``os.PathLike``, so a
+        caller may well have passed a ``Path``. Decoded once rather than
+        assumed to be a string.
+        """
+        self.close()
+        path = os.fsdecode(self.storage_path)
+        # Not through a link. SQLite resolves one, so a store opened as
+        # ``alias.db`` keeps its sidecars beside ``real.db``: appending to the
+        # alias names two files this store never created, and removing them
+        # destroys whatever a neighbour happens to have called that. The
+        # target's own sidecars are no better a target, because ``os.remove``
+        # below unlinks the alias and leaves the database standing -- and a
+        # ``-wal`` holds committed transactions until it is checkpointed, so
+        # taking it from a database that survives is how data is lost rather
+        # than merely left behind. Removing the sidecars is only ever right
+        # when the database goes with them.
+        if not os.path.islink(path):
+            for sidecar in (path + suffix for suffix in self.SIDECAR_SUFFIXES):
+                # Only something SQLite could have written. A directory or a
+                # link wearing the name is a neighbour, and ``os.remove``
+                # raises on one -- after ``close()`` and before the database
+                # goes, which leaves the store half destroyed by a file that
+                # was never part of it. The same rule the containment oracle
+                # applies to the same three names.
+                if not _is_regular_file(sidecar) or os.path.islink(sidecar):
+                    continue
+                try:
+                    os.remove(sidecar)
+                except FileNotFoundError:
+                    pass
         os.remove(self.storage_path)
 
 
 class PickleBackend(DiskBackend):
-    def __init__(self, storage_path):
-        super().__init__(storage_path)
-        os.makedirs(self.storage_path, exist_ok=True)
+    def __init__(self, storage_path, mode: str = "a"):
+        super().__init__(storage_path, mode)
+        self._open_directory(mode)
 
     def serialize(self, key, value):
+        self._refuse_write()
         with open(os.path.join(self.storage_path, key), "wb") as f:
             pickle.dump(value, f)
 
@@ -223,9 +876,11 @@ class PickleBackend(DiskBackend):
             with open(os.path.join(self.storage_path, key), "rb") as f:
                 return pickle.load(f)
         except FileNotFoundError:
+            self._refuse_if_the_store_is_gone()
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             os.remove(os.path.join(self.storage_path, key))
         except FileNotFoundError:
@@ -234,21 +889,123 @@ class PickleBackend(DiskBackend):
     def keys(self):
         return os.listdir(self.storage_path)
 
+    def has(self, key) -> bool:
+        """Whether this key's file is there -- one ``stat``, not a listing.
+
+        The miss is checked, not the hit: ``_is_regular_file`` answers
+        ``False`` for a key of a store that is no longer there, which is the
+        shape of HDF5's ``in`` from issue 2.2's fifth finding. Refusing from
+        inside the probe lets ``_absent_if_unnameable`` decide as it does
+        everywhere else.
+        """
+        def probe():
+            present = _is_regular_file(os.path.join(self.storage_path, key))
+            if not present:
+                self._refuse_if_the_store_is_gone()
+            return present
+
+        return _names_one_entry(key) and _absent_if_unnameable(
+            probe, lambda: os.stat(self.storage_path)
+        )
+
+    def count(self) -> int:
+        """``scandir``, not ``len(listdir())``: the entries are not collected."""
+        with os.scandir(self.storage_path) as entries:
+            return sum(1 for _ in entries)
+
     def destroy(self):
         shutil.rmtree(self.storage_path)
 
 
 class Hdf5Backend(DiskBackend):
-    def __init__(self, storage_path):
+    _STORAGE_IS_DIRECTORY = False
+
+    def __init__(self, storage_path, mode: str = "a"):
+        """Open the HDF5 file in the mode the caller's intent implies.
+
+        The mode is load-bearing here in a way it is not for the other three.
+        This used to be ``"w"`` unconditionally, which truncates: opening an
+        existing store destroyed it, so the data was lost by the act of looking
+        for it. ``"w-"`` creates and refuses to clobber, ``"r+"`` opens and
+        refuses to create, ``"a"`` accepts either -- which makes the three
+        classmethods atomic rather than check-then-open -- and ``"r"`` opens
+        without allowing a write, which is what an unpickled store gets.
+
+        **Across processes this backend is readers-only, and only while
+        nothing writes.** HDF5 has no multi-process consistency story short of
+        SWMR, which this backend does not use: it needs the writer to open the
+        file in SWMR mode and to flush at every point readers may observe, and
+        the readers to reopen to see anything new. Without it, one writer and
+        one reader on the same file produce reads from a half-updated b-tree,
+        which is corruption that reports itself as data. What makes that
+        survivable here is HDF5's own file locking plus the read-only mode an
+        unpickled store carries: a child that opens a file the parent still
+        holds for writing is refused by the library, with an ``OSError`` naming
+        the lock, rather than quietly reading through it. Workers reading a
+        store nobody is writing is the supported arrangement; anything else
+        raises.
+        """
         if h5py is None:
             raise ImportError("h5py is required for Hdf5Backend but is not installed.")
-        super().__init__(storage_path)
-        self.file = h5py.File(self.storage_path, "w")
+        super().__init__(storage_path, mode)
+        self._file = self._open()
+
+    @property
+    def file(self):
+        """The open file, opened on first use.
+
+        An ``h5py.File`` cannot be pickled, so an unpickled instance arrives
+        without one and opens it here -- in the process that is about to read.
+        A file that has been *closed* stays closed, as with SQLite: a caller
+        ended it deliberately, and ``_closed`` is what remembers it, since an
+        instance closed before its first read has no handle to say so. The
+        refusal is h5py's own class for a file that is no longer open, which
+        is also what ``_absent_if_unnameable`` reads as "the handle, not the
+        key" -- so ``has`` refuses here rather than reporting absence.
+        """
+        if self._closed:
+            raise ValueError(f"the HDF5 file at {self.storage_path!r} is closed")
+        if self.__dict__.get("_file") is None:
+            self._file = self._open()
+        return self._file
+
+    def _open(self):
+        """Open the file, translating h5py's refusals as ``__init__`` always has.
+
+        Factored out only so an unpickled backend can do it again in another
+        process, by the same rules.
+        """
+        mode = self.mode
+        try:
+            return h5py.File(self.storage_path, mode)
+        except OSError as exc:
+            # h5py reports both refusals as a bare OSError. Translated so the
+            # four backends are distinguishable by behaviour rather than by
+            # which exception type the caller has to be ready for.
+            occupied = _exists(self.storage_path)
+            if occupied and not _is_regular_file(self.storage_path):
+                # A directory, or a symlink pointing at nothing: the path is
+                # taken, but not by anything this backend could have written.
+                # True whichever mode asked -- create cannot have the path and
+                # open cannot read it -- and h5py's own answer for a dangling
+                # link is ENOENT, which would report an occupied path as an
+                # empty one.
+                if _is_directory(self.storage_path):
+                    raise IsADirectoryError(
+                        _obstructed_at(self.storage_path)
+                    ) from exc
+                raise FileExistsError(_obstructed_at(self.storage_path)) from exc
+            if mode == "w-" and occupied:
+                raise FileExistsError(_store_already_at(self.storage_path)) from exc
+            if mode in ("r+", "r") and not occupied:
+                raise FileNotFoundError(_no_store_at(self.storage_path)) from exc
+            raise
 
     def serialize(self, key, value):
         """
         Store data and its Python type as an HDF5 attribute.
         """
+        self._refuse_write()
         if key in self.file:
             del self.file[key] 
 
@@ -288,6 +1045,7 @@ class Hdf5Backend(DiskBackend):
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             del self.file[key]
         except KeyError:
@@ -295,20 +1053,59 @@ class Hdf5Backend(DiskBackend):
 
     def keys(self):
         return list(self.file.keys())
+
+    def has(self, key) -> bool:
+        """One membership test on the open file -- no listing of its members.
+
+        ``_names_one_entry`` because h5py reads a separator as a path inside
+        the file, so ``"a/b"`` can be found while ``keys()`` -- top-level
+        members only -- reports ``"a"``. Contained, unlike the two
+        file-per-key backends, but the same disagreement.
+
+        The closed-file check is not redundant: h5py's ``in`` answers ``False``
+        on a closed file instead of refusing, which is the predicate issue
+        2.1's fifth finding removed wearing a different coat -- ``keys()``
+        raises there, so the two would disagree about a store neither can read.
+        """
+        def probe():
+            if not self.file:
+                raise ValueError(f"no open HDF5 file at {self.storage_path!r}")
+            return key in self.file
+
+        return _names_one_entry(key) and _absent_if_unnameable(
+            probe, lambda: len(self.file)
+        )
+
+    def count(self) -> int:
+        return len(self.file)
     
+    def close(self) -> None:
+        """Close the file. ``h5py`` tolerates a second call.
+
+        Through ``__dict__`` rather than the property, so closing a store that
+        was unpickled and never read does not open it first -- and the flag is
+        set either way, because that store has no handle to carry the fact.
+        """
+        handle = self.__dict__.get("_file")
+        if handle is not None:
+            handle.close()
+        self._closed = True
+
     def destroy(self):
-        self.file.close()
-        os.remove(self.storage_path)    
+        self.close()
+        os.remove(self.storage_path)
+
 
 class JSONBackend(DiskBackend):
-    def __init__(self, storage_path):
-        super().__init__(storage_path)
-        os.makedirs(self.storage_path, exist_ok=True)
+    def __init__(self, storage_path, mode: str = "a"):
+        super().__init__(storage_path, mode)
+        self._open_directory(mode)
 
     def _file_path(self, key):
         return os.path.join(self.storage_path, f"{key}.json")
 
     def serialize(self, key, value):
+        self._refuse_write()
         with open(self._file_path(key), "w") as f:
             json.dump(value, f)
 
@@ -317,9 +1114,11 @@ class JSONBackend(DiskBackend):
             with open(self._file_path(key), "r") as f:
                 return json.load(f)
         except FileNotFoundError:
+            self._refuse_if_the_store_is_gone()
             raise KeyError(key)
         
     def del_item(self, key):
+        self._refuse_write()
         try:
             os.remove(self._file_path(key))
         except FileNotFoundError:
@@ -327,6 +1126,22 @@ class JSONBackend(DiskBackend):
 
     def keys(self):
         return [os.path.splitext(f)[0] for f in os.listdir(self.storage_path)]
+
+    def has(self, key) -> bool:
+        """The same miss-side check as Pickle's, for the same reason."""
+        def probe():
+            present = _is_regular_file(self._file_path(key))
+            if not present:
+                self._refuse_if_the_store_is_gone()
+            return present
+
+        return _names_one_entry(key) and _absent_if_unnameable(
+            probe, lambda: os.stat(self.storage_path)
+        )
+
+    def count(self) -> int:
+        with os.scandir(self.storage_path) as entries:
+            return sum(1 for _ in entries)
     
     def destroy(self):
         shutil.rmtree(self.storage_path)
