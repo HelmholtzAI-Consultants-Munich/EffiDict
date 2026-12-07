@@ -25,9 +25,9 @@ import time
 
 import pytest
 
-from effidict import Cache, Hdf5Backend, LRUPolicy, SqliteBackend
+from effidict import Cache, LRUPolicy, SqliteBackend
 
-from .helpers import store_bytes
+from .helpers import sidecars_of, store_bytes
 
 pytestmark = pytest.mark.slow
 
@@ -228,6 +228,32 @@ def test_bulk_write_does_not_issue_one_call_per_item(make_dict, backend_spy):
 # --------------------------------------------------------------------------
 
 
+def quiesced_size(backend):
+    """Bytes the store occupies once nothing is holding its data out of it.
+
+    ``store_bytes`` answers what the store occupies *right now*, journal
+    included, which is the question ``destroy`` and the containment oracle ask.
+    It is the wrong question here. Both guards below ask what the *data* costs
+    to store, and in WAL mode a committed value stays in ``-wal`` until a
+    checkpoint while a fixed 32 KiB ``-shm`` exists for as long as any
+    connection is open -- so a live measurement reports journal churn, and the
+    churn dwarfs the data. Measured, a 10k-integer list live: 4 KiB of
+    database, 82 of journal, 32 of shared-memory index.
+
+    Closing checkpoints and drops both, which is why the measurement is taken
+    closed rather than by subtracting the sidecars: a subtraction would still
+    be reading a database the data has not reached. The assertion is the pin --
+    ``test_stored_size_grows_linearly_with_the_data`` runs this for SQLite
+    without an ``xfail`` over it, so dropping the close from here fails there.
+    """
+    backend.close()
+    assert not sidecars_of(backend.storage_path), (
+        "precondition: the store is quiesced, so what follows measures the "
+        "database rather than an un-checkpointed journal"
+    )
+    return store_bytes(backend.storage_path)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -252,7 +278,7 @@ def test_stored_payload_is_not_far_larger_than_the_data(tmp_path):
     backend = SqliteBackend(str(tmp_path / "store"))
     try:
         backend.serialize("payload", value)
-        stored = store_bytes(backend.storage_path)
+        stored = quiesced_size(backend)
     finally:
         try:
             backend.destroy()
@@ -265,15 +291,7 @@ def test_stored_payload_is_not_far_larger_than_the_data(tmp_path):
     )
 
 
-#: Backends whose per-item cost rises as the store fills. Measured over 250 vs
-#: 1000 items of 200 bytes: Pickle and JSON are exactly linear (215 and 202
-#: bytes per item at both sizes), SQLite is sub-linear as its fixed header
-#: amortises (279 -> 258), and HDF5 goes the wrong way (343 -> 569) because its
-#: group index grows with the number of links.
-SUPERLINEAR_BACKENDS = {Hdf5Backend}
-
-
-def test_stored_size_grows_linearly_with_the_data(request, backend_cls, tmp_path):
+def test_stored_size_grows_linearly_with_the_data(backend_cls, tmp_path):
     """Four times the data must not cost dramatically more than four times the space.
 
     A ratio within one run, so it says nothing about absolute efficiency -- that
@@ -281,26 +299,25 @@ def test_stored_size_grows_linearly_with_the_data(request, backend_cls, tmp_path
     fills. That distinction matters for a store aimed at data far larger than
     RAM: a layout whose overhead grows with key count gets worse exactly where it
     is needed most.
-    """
-    if backend_cls in SUPERLINEAR_BACKENDS:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    "HDF5 group metadata grows with the number of datasets, so "
-                    "per-item cost rises from ~343 to ~569 bytes between 250 and "
-                    "1000 keys (issue 7.2)"
-                ),
-            )
-        )
 
+    Measured quiesced, over 250 vs 1000 items of 200 bytes: Pickle 215 and JSON
+    202 bytes per item at both sizes, SQLite 279 -> 258 as its fixed header
+    amortises, HDF5 639 -> 630. No backend degrades, so none is excused here.
+
+    HDF5 used to be, on a reading of 343 -> 569 attributed to its group index
+    growing with the number of links. That measurement was taken on an open
+    file and was reading unflushed buffers, which understate a small store far
+    more than a large one -- closed, the same 250-key store measures 639 bytes
+    per item rather than 343, and the growth disappears. The index does grow;
+    it does not grow fast enough to show up between these two sizes.
+    """
     sizes = {}
     for count in (250, 1000):
         backend = backend_cls(str(tmp_path / f"store-{count}"))
         try:
             for i in range(count):
                 backend.serialize(f"k{i:05d}", "x" * 200)
-            sizes[count] = store_bytes(backend.storage_path)
+            sizes[count] = quiesced_size(backend)
         finally:
             try:
                 backend.destroy()

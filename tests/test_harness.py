@@ -22,6 +22,7 @@ from .helpers import (
     cached_keys,
     is_lossy,
     is_unsupported,
+    sidecars_of,
     store_bytes,
     supported_kinds,
 )
@@ -334,6 +335,46 @@ def test_store_bytes_accepts_a_path_like_store(tmp_path):
 
         assert store_bytes(tmp_path / "store.db") == store_bytes(
             str(tmp_path / "store.db")
+        )
+    finally:
+        backend.destroy()
+
+
+def test_store_bytes_counts_the_journal_of_a_live_sqlite_store(tmp_path):
+    """A live SQLite store measures far larger than the data it holds.
+
+    This is correct for the question ``store_bytes`` exists to answer -- what
+    the store occupies right now, which is what ``destroy`` has to remove and
+    what the containment oracle has to account for. It is a trap for the other
+    question, what the data costs to store, and ``test_complexity.py`` closes
+    before measuring because of it.
+
+    Both halves are SQLite's documented WAL behaviour rather than anything this
+    project decides: a committed value stays in ``-wal`` until a checkpoint, a
+    ``-shm`` index exists while any connection is open, and a clean close of
+    the last connection checkpoints and removes both. Pinned here so neither
+    half can change unnoticed -- dropping the sidecars from ``store_bytes``
+    would silently shrink every store the oracle measures.
+    """
+    backend = SqliteBackend(str(tmp_path / "store.db"))
+    try:
+        backend.serialize("payload", list(range(10000)))
+
+        assert sidecars_of(backend.storage_path), (
+            "precondition: an open WAL store keeps sidecars beside the database"
+        )
+        live = store_bytes(backend.storage_path)
+
+        backend.close()
+
+        assert not sidecars_of(backend.storage_path), (
+            "a clean close checkpoints the journal and removes it"
+        )
+        quiesced = store_bytes(backend.storage_path)
+
+        assert quiesced < live, (
+            f"the journal and shared-memory index are counted while the store "
+            f"is open ({live} bytes) and gone once it is closed ({quiesced})"
         )
     finally:
         backend.destroy()

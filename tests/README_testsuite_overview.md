@@ -2251,7 +2251,7 @@ Strict `xfail`.
 
 Requires `copy.deepcopy(d)` to be refused for the same reason.
 
-SQLite and HDF5 may already fail during deep copying because their handles cannot be pickled, but that is not sufficient—the error must clearly tell callers to use `clone()`.
+Until issue 2.3 SQLite and HDF5 failed during deep copying because their handles could not be pickled. They no longer do: `__getstate__` hands the copy a path and a mode, so the copy is made rather than refused, and the refusal has to come from the facade. Failing was never sufficient anyway—the error must clearly tell callers to use `clone()`.
 
 ### `test_copying_does_not_destroy_the_originals_storage`
 
@@ -2307,7 +2307,7 @@ After the deserialized child is collected:
 
 This covers the joblib failure where a worker’s temporary copy deletes the parent’s storage when the worker finishes.
 
-SQLite and HDF5 currently also fail because their backend handles are not picklable.
+SQLite and HDF5 used to fail here too, because their backend handles were not picklable. Since issue 2.3 they reach the same place as the other two, and what the spec is still waiting on is the ownership defect itself (issue 3.1).
 
 ## Explicit lifecycle tests
 
@@ -2655,7 +2655,7 @@ The suite distinguishes:
 
 Contains all four since issue 2.3.
 
-SQLite holds a live `sqlite3.Connection` and HDF5 an open `h5py.File`, neither of which can be pickled. What crosses the boundary is the storage path and a read-only mode; the handle is dropped and reopened on first use in the child.
+SQLite holds a live `sqlite3.Connection` and HDF5 an open `h5py.File`, neither of which can be pickled — which is what kept both out of a worker process until issue 2.3. What crosses the boundary instead is the storage path, a read-only mode, and whether the store has been closed; the handle is dropped and reopened on first use in the child.
 
 ### `THREAD_AFFINE_BACKENDS`
 
@@ -2736,7 +2736,7 @@ The test also verifies that the writer itself eventually succeeds. Otherwise, a 
 
 Pickles and unpickles each backend, then verifies the revived backend can read existing data.
 
-SQLite and HDF5 receive strict runtime `xfail` markers.
+All four pass since issue 2.3, so the strict runtime `xfail` branch marks nothing today. It stays because `PICKLABLE_BACKENDS` is a claim about reality rather than a hand-kept list, and `test_picklable_backend_table_matches_reality` re-derives it every run.
 
 Both original and revived handles are released because they may reference the same storage.
 
@@ -2748,7 +2748,7 @@ This prevents the literal capability table from becoming outdated.
 
 ## Joblib read-only worker tests
 
-These run only for currently picklable backends.
+These run over `PICKLABLE_BACKENDS`, which since issue 2.3 is all four. The `xfail`s left on them are the storage-ownership defect of issue 3.1, not anything about pickling.
 
 ### `test_joblib_workers_can_read`
 
