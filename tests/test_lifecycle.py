@@ -351,6 +351,73 @@ def test_destroy_removes_the_store_given_a_path_like_path(backend_cls, storage_d
         _remove(path)
 
 
+def test_destroy_removes_every_file_the_store_is_made_of(storage_dir):
+    """What ``destroy()`` removes and what the suite calls the store are one list.
+
+    SQLite only, since it is the only backend with files beside its own, and
+    ``-journal`` is the one that went missing: WAL mode keeps no rollback
+    journal, so the two obvious suffixes looked like the whole set while
+    ``store_bytes`` and the containment oracle both counted three. A database
+    that was ever in rollback mode, or that was interrupted before the WAL
+    pragma took, leaves one behind -- and by the suite's own definition that
+    journal is part of the store, so destroying the store has to take it.
+
+    Planted after ``close()`` rather than before: SQLite owns ``-wal`` and
+    ``-shm`` while a connection is open and removes them itself on a clean
+    close, so writing them underneath it would be testing SQLite, not this.
+    """
+    backend = SqliteBackend(str(storage_dir / "store.db"))
+    backend.serialize("k", "v")
+    backend.close()
+
+    # Spelled out rather than read from ``SqliteBackend.SIDECAR_SUFFIXES``.
+    # The claim is about what that tuple has to contain, so planting from the
+    # tuple would plant whatever it currently says and pass either way --
+    # measured: dropping ``-journal`` from it left this spec green. These three
+    # are SQLite's own companions to a database file.
+    for suffix in ("-wal", "-shm", "-journal"):
+        (storage_dir / f"store.db{suffix}").write_text("sidecar")
+
+    try:
+        backend.destroy()
+
+        left = sorted(entry.name for entry in storage_dir.iterdir())
+        assert not left, f"destroy() left part of the store behind: {left}"
+    finally:
+        for leftover in storage_dir.iterdir():
+            _remove(leftover)
+
+
+def test_destroy_is_not_stopped_by_a_neighbour_wearing_a_sidecar_name(storage_dir):
+    """A sidecar name occupied by something else must not strand the store.
+
+    The other edge of the same list. ``os.remove`` raises on a directory, and
+    the sweep runs after ``close()`` and before the database file goes -- so a
+    directory called ``store.db-journal`` beside the store left ``destroy()``
+    raising with the database still on disk and nothing holding it open. Only
+    a plain file can be a sidecar SQLite wrote, which is the rule the
+    containment oracle already applies to the same three names.
+    """
+    backend = SqliteBackend(str(storage_dir / "store.db"))
+    backend.serialize("k", "v")
+
+    neighbour = storage_dir / "store.db-journal"
+    neighbour.mkdir()
+
+    try:
+        backend.destroy()
+
+        assert not (storage_dir / "store.db").exists(), (
+            "destroy() left the database behind"
+        )
+        assert neighbour.is_dir(), (
+            "destroy() removed a neighbour it did not write"
+        )
+    finally:
+        for leftover in storage_dir.iterdir():
+            _remove(leftover)
+
+
 @pytest.mark.skipif(
     os.name != "posix", reason="symlinks need privilege on Windows"
 )

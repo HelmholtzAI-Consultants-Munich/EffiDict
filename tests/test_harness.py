@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 from .conftest import BACKENDS
+from effidict import SqliteBackend
+
 from .helpers import (
     UNSUPPORTED,
     VALUE_KINDS,
@@ -20,6 +22,7 @@ from .helpers import (
     cached_keys,
     is_lossy,
     is_unsupported,
+    store_bytes,
     supported_kinds,
 )
 
@@ -315,6 +318,25 @@ def test_value_support_tables_match_reality(backend_cls, kind, tmp_path):
     finally:
         with contextlib.suppress(Exception):
             backend.destroy()
+
+
+def test_store_bytes_accepts_a_path_like_store(tmp_path):
+    """``storage_path`` may be any ``os.PathLike``, and the helper has to follow.
+
+    Naming a sidecar is the one thing here that needs the path as a string, and
+    it is the same place the backend's own ``destroy()`` got it wrong: a
+    ``Path`` reached ``path + "-wal"`` and raised ``TypeError`` where every
+    ``os.path`` call around it had always taken one.
+    """
+    backend = SqliteBackend(str(tmp_path / "store.db"))
+    try:
+        backend.serialize("k", "v")
+
+        assert store_bytes(tmp_path / "store.db") == store_bytes(
+            str(tmp_path / "store.db")
+        )
+    finally:
+        backend.destroy()
 
 
 def test_support_tables_partition_every_kind():

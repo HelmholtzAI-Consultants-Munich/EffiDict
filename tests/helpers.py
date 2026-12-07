@@ -253,11 +253,19 @@ def _is_nan(value):
 #: measurement of the database alone reports a store far smaller than the data
 #: that is in it. Named exactly rather than matched by prefix, so an entry that
 #: merely starts with the store's name is still an entry.
-SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+#: Read from the backend rather than restated here, so "what counts as the
+#: store" has one answer. Spelling it out a second time is how ``destroy()``
+#: came to remove two of these three while the suite counted all three.
+SIDECAR_SUFFIXES = SqliteBackend.SIDECAR_SUFFIXES
 
 
 def sidecars_of(path):
-    """The store's own extra files that exist right now, if any."""
+    """The store's own extra files that exist right now, if any.
+
+    ``storage_path`` may be any ``os.PathLike``, and naming a sidecar is the
+    one thing that needs it as a string -- the same decode the backend does.
+    """
+    path = os.fsdecode(path)
     return [path + suffix for suffix in SIDECAR_SUFFIXES if os.path.exists(path + suffix)]
 
 

@@ -260,11 +260,10 @@ class DiskBackend(ABC):
     _REOPEN_MODE = "r"
 
     #: Whether ``close()`` has been called on this instance. A class attribute
-    #: so every instance has one without ``__init__`` or ``__setstate__``
-    #: remembering to set it, and so an unpickled copy -- a new store to the
-    #: process that revives it -- starts open. Only the two backends holding a
-    #: handle consult it: the file-per-key pair open and close a file per
-    #: operation and have nothing to end.
+    #: so every instance has one without ``__init__`` remembering to set it,
+    #: and so a backend that has not been closed costs nothing to carry. Only
+    #: the two backends holding a handle consult it: the file-per-key pair open
+    #: and close a file per operation and have nothing to end.
     _closed = False
 
     def __getstate__(self):
@@ -282,8 +281,19 @@ class DiskBackend(ABC):
         Read-only whatever this object was opened as. The parent holds a cache
         of keys that are not on disk yet, so a child that wrote would be
         writing underneath an owner that does not know it happened.
+
+        Closed, though, is carried rather than normalised. The mode is this
+        object's relationship to the store and does not survive the trip;
+        having been closed is a thing the caller did to the store, and a round
+        trip is not an undo. Without it ``close()`` then a read refused while
+        ``close()``, pickle, read answered -- the same two calls either side of
+        a copy, disagreeing.
         """
-        return {"storage_path": self.storage_path, "mode": self._REOPEN_MODE}
+        return {
+            "storage_path": self.storage_path,
+            "mode": self._REOPEN_MODE,
+            "_closed": self._closed,
+        }
 
     def __setstate__(self, state):
         """Take the path and the mode, and open nothing.
@@ -313,6 +323,26 @@ class DiskBackend(ABC):
                 f"{self.storage_path!r} is open read-only: a store reached "
                 "through a worker may be read, not written"
             )
+
+    def _refuse_if_the_store_is_gone(self) -> None:
+        """Raise rather than let a missing *store* read as a missing key.
+
+        The other half of :meth:`_open_directory`, for the same two backends
+        and for the opposite moment. They hold no handle, so nothing between
+        construction and a read notices that the directory has gone -- and
+        both of the calls that would notice fail silently: ``open`` on a key
+        inside it raises ``FileNotFoundError``, exactly as a missing key does,
+        and ``os.path.isfile`` answers ``False``, exactly as a missing key
+        does. A store deleted under a reader therefore reported every key
+        absent while ``keys()`` and ``count()`` refused, which is the
+        disagreement issue 2.2 exists to prevent.
+
+        Reached only once a key has already been found missing, so a hit pays
+        nothing for it. SQLite and HDF5 need no equivalent: their lazy open is
+        the moment, and it already refuses.
+        """
+        if not _is_directory(self.storage_path):
+            raise FileNotFoundError(_no_store_at(self.storage_path))
 
     def _open_directory(self, mode: str) -> None:
         """Make or open the storage directory, honouring ``mode``.
@@ -526,6 +556,14 @@ class DiskBackend(ABC):
 
 
 class SqliteBackend(DiskBackend):
+    #: Every file SQLite keeps beside the database. The suite reads this rather
+    #: than listing the suffixes again, so "what counts as the store" cannot be
+    #: answered one way by ``destroy`` and another by a test. ``-journal``
+    #: belongs here although WAL mode does not use it: a database that was ever
+    #: in rollback mode, or that was interrupted before the WAL pragma took,
+    #: leaves one, and a leftover journal is part of the store either way.
+    SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
     _STORAGE_IS_DIRECTORY = False
 
     #: How long a contended statement waits before giving up, in seconds. WAL
@@ -780,11 +818,12 @@ class SqliteBackend(DiskBackend):
     def destroy(self):
         """Remove the store, which WAL makes more than one file.
 
-        SQLite deletes the ``-wal`` and ``-shm`` sidecars itself when the last
-        connection closes cleanly, and that covers the ordinary case. It does
-        not cover a second handle on the same path -- the one an unpickled copy
-        opens -- still being open when the database file goes, which leaves the
-        sidecars behind with nothing to belong to. Removed explicitly so
+        SQLite deletes its own sidecars when the last connection closes
+        cleanly, and that covers the ordinary case. It does not cover a second
+        handle on the same path -- the one an unpickled copy opens -- still
+        being open when the database file goes, which leaves the sidecars
+        behind with nothing to belong to. Removed explicitly, from
+        :data:`SIDECAR_SUFFIXES` rather than a list spelled out here, so
         "destroy" means the whole store whichever order the handles close in.
 
         A sidecar has to be *named*, which is the one thing here that cannot
@@ -806,7 +845,15 @@ class SqliteBackend(DiskBackend):
         # than merely left behind. Removing the sidecars is only ever right
         # when the database goes with them.
         if not os.path.islink(path):
-            for sidecar in (path + "-wal", path + "-shm"):
+            for sidecar in (path + suffix for suffix in self.SIDECAR_SUFFIXES):
+                # Only something SQLite could have written. A directory or a
+                # link wearing the name is a neighbour, and ``os.remove``
+                # raises on one -- after ``close()`` and before the database
+                # goes, which leaves the store half destroyed by a file that
+                # was never part of it. The same rule the containment oracle
+                # applies to the same three names.
+                if not _is_regular_file(sidecar) or os.path.islink(sidecar):
+                    continue
                 try:
                     os.remove(sidecar)
                 except FileNotFoundError:
@@ -829,6 +876,7 @@ class PickleBackend(DiskBackend):
             with open(os.path.join(self.storage_path, key), "rb") as f:
                 return pickle.load(f)
         except FileNotFoundError:
+            self._refuse_if_the_store_is_gone()
             raise KeyError(key)
         
     def del_item(self, key):
@@ -842,10 +890,22 @@ class PickleBackend(DiskBackend):
         return os.listdir(self.storage_path)
 
     def has(self, key) -> bool:
-        """Whether this key's file is there -- one ``stat``, not a listing."""
+        """Whether this key's file is there -- one ``stat``, not a listing.
+
+        The miss is checked, not the hit: ``_is_regular_file`` answers
+        ``False`` for a key of a store that is no longer there, which is the
+        shape of HDF5's ``in`` from issue 2.2's fifth finding. Refusing from
+        inside the probe lets ``_absent_if_unnameable`` decide as it does
+        everywhere else.
+        """
+        def probe():
+            present = _is_regular_file(os.path.join(self.storage_path, key))
+            if not present:
+                self._refuse_if_the_store_is_gone()
+            return present
+
         return _names_one_entry(key) and _absent_if_unnameable(
-            lambda: _is_regular_file(os.path.join(self.storage_path, key)),
-            lambda: os.stat(self.storage_path),
+            probe, lambda: os.stat(self.storage_path)
         )
 
     def count(self) -> int:
@@ -1054,6 +1114,7 @@ class JSONBackend(DiskBackend):
             with open(self._file_path(key), "r") as f:
                 return json.load(f)
         except FileNotFoundError:
+            self._refuse_if_the_store_is_gone()
             raise KeyError(key)
         
     def del_item(self, key):
@@ -1067,9 +1128,15 @@ class JSONBackend(DiskBackend):
         return [os.path.splitext(f)[0] for f in os.listdir(self.storage_path)]
 
     def has(self, key) -> bool:
+        """The same miss-side check as Pickle's, for the same reason."""
+        def probe():
+            present = _is_regular_file(self._file_path(key))
+            if not present:
+                self._refuse_if_the_store_is_gone()
+            return present
+
         return _names_one_entry(key) and _absent_if_unnameable(
-            lambda: _is_regular_file(self._file_path(key)),
-            lambda: os.stat(self.storage_path),
+            probe, lambda: os.stat(self.storage_path)
         )
 
     def count(self) -> int:

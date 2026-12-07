@@ -7,8 +7,9 @@ Which marker each test carries is deliberate, following the rule written into
 ``test_dict_conformance.py``: a ``strict`` xfail is a claim that the defect shows
 up on *every* run, so only deterministic probes get one. Measured here:
 
-* a single cross-thread backend operation fails 5/5 on SQLite -- deterministic,
-  strict;
+* a single cross-thread backend operation used to fail 5/5 on SQLite --
+  deterministic, strict -- and since issue 2.3 set ``check_same_thread=False``
+  it fails on nothing, so the marker is applied to an empty table;
 * the blocking-eviction probe is deterministic by construction -- strict;
 * joblib destroying the shared storage happens 5/5 -- strict;
 * a *particular* worker's read failing happens 2-3/5, because it depends on when
@@ -75,10 +76,13 @@ else:
 #: so a backend that acquires an affinity has somewhere to be declared.
 THREAD_AFFINE_BACKENDS = set()
 
-#: The worker-process specs below all run over the same restricted set: a
+#: The worker-process specs below run over this set rather than the matrix: a
 #: backend that cannot be pickled never reaches a worker, so parametrizing over
-#: the whole matrix would only re-report issue 2.3, which
-#: ``test_all_backends_are_picklable`` already owns.
+#: all four would only re-report whatever stopped it, which
+#: ``test_all_backends_are_picklable`` already owns. Since issue 2.3 the two
+#: are the same four backends and the restriction selects nothing, which is the
+#: point of reading the table rather than naming backends here: when one stops
+#: being picklable, these specs follow without being edited.
 #:
 #: Built through ``backend_marks`` rather than from the bare classes. Naming
 #: ``backend_cls`` in a ``parametrize`` overrides the fixture, and with it the
@@ -131,9 +135,13 @@ def _worker_write(store, key, value):
 def test_backend_is_usable_from_another_thread(request, backend_cls, storage_dir):
     """A backend opened in one thread must be usable from another.
 
-    The deterministic half of thread safety, and the reason the stress test below
-    cannot be strict: SQLite binds its connection to the creating thread, so a
-    single cross-thread read fails every time, with no race involved.
+    The deterministic half of thread safety. It was also the reason the stress
+    test below could not be strict: SQLite bound its connection to the creating
+    thread, so a single cross-thread read failed every time with no race
+    involved. Issue 2.3 removed that refusal, and
+    ``THREAD_AFFINE_BACKENDS`` is empty -- the branch below now marks nothing
+    and is kept as the table's reader, so a backend that acquires an affinity
+    has somewhere to declare it.
     """
     if backend_cls in THREAD_AFFINE_BACKENDS:
         request.applymarker(
@@ -180,10 +188,13 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
 
     Issue 1.2 closed the eviction gap -- the store writes a victim out before
     dropping it, under one lock -- so the three file-backed backends now pass
-    outright. SQLite still raises ``ProgrammingError`` across threads, so it
-    keeps the marker until issue 2.3. Not strict even there: scheduling decides
-    which thread reaches the connection first, and a bet that every run loses is
-    the kind of marker that XPASSes in CI at the worst moment. The deterministic
+    outright. SQLite kept the marker for the ``ProgrammingError`` it raised
+    across threads; issue 2.3 removed that, and what is left is the thread
+    *safety* the connection still lacks, which waits on the lock from issue
+    5.1. Not strict, and that is why it reads as an XPASS today rather than a
+    failure: scheduling decides which thread reaches the connection first, and
+    a bet that every run loses is the kind of marker that XPASSes in CI at the
+    worst moment. The deterministic
     pins for the same defects are ``test_backend_is_usable_from_another_thread``
     above and ``test_reader_never_observes_a_key_mid_eviction`` below, plus 0.4's
     ``test_no_key_is_ever_absent_from_both_tiers``.
@@ -196,8 +207,9 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
             pytest.mark.xfail(
                 strict=False,  # a race; see the docstring
                 reason=(
-                    "concurrent writers lose keys: SQLite raises "
-                    "ProgrammingError across threads (issue 2.3)"
+                    "concurrent writers lose keys: the SQLite connection is "
+                    "reachable from every thread but not serialised between "
+                    "them, which waits on the lock from issue 5.1"
                 ),
             )
         )
@@ -434,7 +446,10 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
     """Every backend must survive a pickle round-trip.
 
     A store that cannot be pickled cannot reach a joblib worker at all, so this
-    gates every other spec in this section.
+    gates every other spec in this section. Since issue 2.3 all four pass and
+    the branch below marks nothing; it stays because ``PICKLABLE_BACKENDS`` is
+    a claim about reality that ``test_picklable_backend_table_matches_reality``
+    re-derives, not a list to be kept in step by hand.
     """
     if backend_cls not in PICKLABLE_BACKENDS:
         request.applymarker(
@@ -453,6 +468,11 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
         backend.serialize("k", "v")
 
         revived = pickle.loads(pickle.dumps(backend))
+
+        # Closed before the copy reads, for the reason spelled out in the spec
+        # below: with the original still open, HDF5's lazy reopen does not
+        # happen at all.
+        backend.close()
 
         assert revived.deserialize("k") == "v"
     finally:
@@ -491,6 +511,17 @@ def test_a_pickled_backend_carries_no_live_handle(backend_cls, storage_dir):
             if isinstance(value, LIVE_HANDLE_TYPES)
         )
         assert not live, f"a live handle crossed the boundary: {live}"
+
+        # Closed first, and the spec is weaker without it. HDF5 hands a second
+        # open of the same path *in the same process* the identifier it
+        # already holds: measured, the two files compare equal and the ``"r"``
+        # that was asked for comes back as ``"r+"``. So with the original open
+        # there is no lazy reopen to observe, and the assertion below would be
+        # reading through the very handle this spec exists to prove was not
+        # carried across. Between processes, which is the arrangement this
+        # stands in for, that second open is refused outright by HDF5's file
+        # locking -- measured as BlockingIOError, errno 35.
+        backend.close()
 
         # And the lazy open, when it does happen, reaches the same store.
         assert revived.deserialize("k") == "v"
@@ -636,9 +667,11 @@ def test_joblib_workers_can_read(backend_cls, storage_dir):
     deterministic pin for the same defect is
     ``test_joblib_workers_do_not_destroy_storage`` below, which fails 5/5.
 
-    Restricted to the backends that can be pickled at all -- SQLite and HDF5 are
-    blocked earlier by issue 2.3, and ``test_all_backends_are_picklable`` owns
-    that finding.
+    Over the backends that can be pickled at all, which since issue 2.3 is all
+    four: SQLite and HDF5 used to be blocked before reaching a worker, and
+    ``test_all_backends_are_picklable`` owns that. What is left for every
+    backend here is the ownership defect in the docstring above -- issue 3.1 --
+    and not anything about pickling.
     """
     joblib = pytest.importorskip("joblib")
 
