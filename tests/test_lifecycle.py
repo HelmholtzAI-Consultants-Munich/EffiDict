@@ -257,18 +257,22 @@ def test_del_never_destroys_storage(backend_cls, storage_dir):
         _remove(path)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SQLite and HDF5 cannot be pickled at all, and an unpickled Pickle/JSON "
-        "store owns the storage it did not create (issues 2.3, 3.1)"
-    ),
-)
 def test_unpickled_instance_does_not_own_storage(backend_cls, make_dict):
     """A store that arrived over a process boundary must not delete the data.
 
-    This is the joblib failure: the worker's copy is collected when the task ends
-    and takes the parent's cache with it.
+    This is the joblib failure: the worker's copy is collected when the task
+    ends and takes the parent's cache with it. It was an expected failure for
+    two reasons in sequence, and both are now answered. SQLite and HDF5 could
+    not be pickled at all until issue 2.3 sent the path instead of the handle;
+    the copy then arrived intact and still owned what it had not created,
+    until ``destroy`` was made to consult the mode that same issue sets to
+    ``"r"`` on anything unpickled. Passes 4/4.
+
+    Ownership proper is still issue 3.1's, and the distinction matters here
+    because this spec no longer covers it: a copy made by ``copy.copy`` in the
+    owning process carries mode ``"a"``, which refuses nothing.
+    ``test_copying_does_not_destroy_the_originals_storage`` is that spec, and
+    it is still expected to fail.
     """
     d = make_dict()
     d["k"] = "v"

@@ -39,6 +39,7 @@ from .helpers import (
     is_unsupported,
     store_bytes,
 )
+from .conftest import release_store
 
 #: Where each backend decodes a stored payload. Patched to raise, to check an
 #: internal decode failure is not reported as a missing key.
@@ -668,6 +669,108 @@ def test_has_agrees_with_keys_about_a_key_stored_as_null(backend):
         f"has(None) said {backend.has(None)} while keys() reports "
         f"{backend.keys()}"
     )
+
+
+#: A key to store, and a key to ask about afterwards. Each pair is one a
+#: backend might read as the same key twice: an integer against the text row
+#: SQLite's column affinity and a JSON filename both coerce it to, and the
+#: ``None`` that SQLite alone stores as a value rather than a name.
+#:
+#: ``itself`` is the control. Without it the spec below is satisfied by a
+#: backend that answers ``False`` and ``KeyError`` to everything.
+CONFUSABLE_PROBES = {
+    "int_for_text": ("1", 1),
+    "null": (None, None),
+    "itself": ("k", "k"),
+}
+
+
+@pytest.mark.parametrize("label", sorted(CONFUSABLE_PROBES))
+def test_reading_and_deleting_answer_about_the_key_has_reports(backend, label):
+    """``has``, ``deserialize`` and ``del_item`` must mean the same key.
+
+    Issue 2.2 made ``has`` a point lookup and taught each backend which keys
+    it can name -- and taught it to ``has`` alone. The other two calls that
+    name a single key went on deriving a location from it unchecked, so three
+    of the four backends ended up able to read, and to **delete**, a key they
+    reported absent. Measured before the fix: SQLite's ``has(1)`` said
+    ``False`` for a store holding ``'1'`` while ``del_item(1)`` removed that
+    row, and JSON did the same through ``f"{key}.json"``. The reverse also
+    held, on the one key SQLite stores as ``NULL``: ``keys()`` listed it and
+    ``has`` found it, while ``deserialize`` raised ``KeyError`` and
+    ``del_item`` removed nothing.
+
+    Stated as agreement rather than as a literal expectation, like the two
+    ``None`` specs above and for the same reason: what each backend makes of
+    a non-string key is its own business and every answer here is legitimate.
+    Three of them disagreeing is not. Refusing such a key outright, with an
+    error that says why, is issue 7.1's.
+    """
+    stored, probe = CONFUSABLE_PROBES[label]
+    try:
+        backend.serialize(stored, "stored value")
+    except Exception:  # noqa: BLE001 - refusing the key is a legitimate answer
+        return
+
+    before = backend.keys()
+    present = backend.has(probe)
+
+    if present:
+        assert backend.deserialize(probe) == "stored value", (
+            f"has({probe!r}) said True but reading it did not give the value"
+        )
+    else:
+        with pytest.raises(KeyError):
+            backend.deserialize(probe)
+
+    backend.del_item(probe)
+
+    if present:
+        assert not backend.has(probe), (
+            f"del_item({probe!r}) left the key it had just reported present"
+        )
+    else:
+        assert backend.keys() == before, (
+            f"del_item({probe!r}) removed something, for a key has() reported "
+            f"absent: {before} -> {backend.keys()}"
+        )
+
+
+def test_del_item_does_not_remove_anything_outside_the_store(
+    backend_cls, storage_dir
+):
+    """A key is a key in this store or it is nothing. It is never a path.
+
+    Containment, and the half of it that was still open. ``_names_one_entry``
+    was written because a membership probe that said yes about a file outside
+    the store made ``Store.delete`` remove it -- and it was applied to the
+    probe. ``del_item`` kept joining the key onto the storage path, so calling
+    it directly with ``"../outsider"`` unlinked a neighbour's file while
+    ``has`` reported the key absent: measured on Pickle and on JSON, which
+    reaches the same file as ``outsider.json``.
+
+    Asserted over the whole parent directory rather than one planted name, so
+    a backend that reaches somewhere else again is caught by the same spec.
+    """
+    root = storage_dir / "root"
+    root.mkdir()
+    for name in ("outsider", "outsider.json"):
+        (root / name).write_text("a file that belongs to no store")
+
+    backend = backend_cls(str(root / "store"))
+    try:
+        before = sorted(entry.name for entry in root.iterdir())
+
+        backend.del_item("../outsider")
+
+        assert sorted(entry.name for entry in root.iterdir()) == before, (
+            "del_item reached outside the storage directory"
+        )
+    finally:
+        release_store(backend)
+        # The planted neighbours are this spec's litter, not the store's, and
+        # the leak detector cannot tell the difference.
+        shutil.rmtree(root)
 
 
 def test_has_does_not_match_a_null_key_with_a_probe_that_is_not_none(backend):

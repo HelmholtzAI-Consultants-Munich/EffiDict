@@ -120,6 +120,17 @@ Notes:
 - A backend used on its own does persist. `SqliteBackend(path)` written to directly, then
   closed, is still there for the next process — it is the facade that destroys, not the
   backend.
+- **A store handed to worker processes now survives them, and HDF5 workers can read.** A
+  copy that arrives by pickle — which is how joblib and `multiprocessing` move one — is
+  read-only, and refuses to write to or destroy the store it was given. Previously the
+  first worker to finish its task deleted the parent's storage out from under its
+  siblings. This applies to copies that crossed a process boundary; a `copy.copy` made
+  alongside the original still owns what it did not create.
+- Pickling an `Hdf5Backend` releases the original's file handle, because HDF5 refuses a
+  reader while any writer holds the file. The original is not closed — its next read or
+  write opens a handle again — but **a writer that keeps writing while workers read is
+  still outside what this backend supports**, on HDF5 and in general. Write, hand the
+  store out, then read.
 - Automatic cleanup during object destruction is best-effort only.
 
 ## License

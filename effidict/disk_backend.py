@@ -331,7 +331,21 @@ class DiskBackend(ABC):
         trip is not an undo. Without it ``close()`` then a read refused while
         ``close()``, pickle, read answered -- the same two calls either side of
         a copy, disagreeing.
+
+        This is also where *this* object lets go of its handle, which is the
+        one thing here with an effect on the original. Pickling a store is the
+        moment it stops being private, and for HDF5 that moment is the whole
+        problem: its lock refuses a reader while any writer holds the file,
+        whether or not that writer has anything left to do. A parent that had
+        written everything, flushed, and was merely holding the handle still
+        refused every worker -- measured, 300 reads out of 300 -- so the
+        arrangement this backend documents as the supported one was the
+        arrangement it could not do. :meth:`_release_handle` is not a close:
+        ``_closed`` stays as it was, and the next use reopens through the lazy
+        property, so the parent keeps reading and writing through a handle it
+        takes back when it needs one.
         """
+        self._release_handle()
         return {
             "storage_path": self.storage_path,
             "mode": self._REOPEN_MODE,
@@ -349,6 +363,21 @@ class DiskBackend(ABC):
         """
         self.__dict__.update(state)
 
+    def _release_handle(self) -> None:
+        """Let go of any live handle, without ending the store.
+
+        A no-op for three of the four backends and for a good reason each
+        time: the file-per-key pair open and close a file per operation and
+        hold nothing between them, and SQLite's readers are not blocked by a
+        writer at all -- WAL is what that setting bought. Only HDF5 overrides
+        it.
+
+        Distinct from :meth:`close`, which is a caller saying the store is
+        over and is remembered as ``_closed``. This says only that the handle
+        is not needed at this instant, which is why the lazy reopen on
+        :attr:`Hdf5Backend.file` is free to take another one.
+        """
+
     def _refuse_write(self) -> None:
         """Raise if this store was opened read-only.
 
@@ -365,6 +394,35 @@ class DiskBackend(ABC):
             raise PermissionError(
                 f"{self.storage_path!r} is open read-only: a store reached "
                 "through a worker may be read, not written"
+            )
+
+    def _refuse_destroy(self) -> None:
+        """Raise if this store was opened read-only. Destroying is not a write.
+
+        Separate from :meth:`_refuse_write`, which is about the *contents*:
+        every write that one refuses leaves the store standing, and a caller
+        told "may be read, not written" about a call that would have deleted
+        the whole thing has been told the smaller half of what did not happen.
+
+        A read-only instance is exactly the one that must not do this. ``"r"``
+        is what :meth:`__getstate__` selects, so it marks the copy a worker
+        process received -- a copy whose ``__del__`` runs when its task ends,
+        on a path the parent still owns and is still writing to. Every
+        backend's ``destroy`` is an ``unlink`` or an ``rmtree`` on an ordinary
+        path, which the process is perfectly entitled to do, so nothing
+        underneath would have stopped it: the mode was the only thing that
+        knew the store belonged to somebody else, and it was consulted on
+        writes alone.
+
+        This does not settle ownership. A ``copy.copy`` made in the owning
+        process carries mode ``"a"`` and is refused by nothing here, and
+        ``Store.owns_storage`` in issue 3.1 is the mechanism that covers it.
+        What this settles is the narrower thing the mode already claimed.
+        """
+        if self.mode == "r":
+            raise PermissionError(
+                f"{self.storage_path!r} is open read-only: a store reached "
+                "through a worker may be read, not destroyed"
             )
 
     def _refuse_if_the_store_is_gone(self) -> None:
@@ -638,7 +696,14 @@ class SqliteBackend(DiskBackend):
 
     @property
     def conn(self):
-        """The connection, opened on first use.
+        """The connection, reopened on first use when there is none.
+
+        Not lazy construction: ``__init__`` connects, because that is where
+        ``mode`` is enforced, and deferring it would let
+        ``SqliteBackend(path, mode="r+")`` succeed on a missing store --
+        exactly what ``test_the_mode_alone_decides_create_from_open`` exists
+        to forbid. Opening eagerly is also what creates the WAL sidecars
+        before the first read, and they are part of the store either way.
 
         A connection is the one thing this backend cannot carry across a
         process boundary, so an unpickled instance arrives without one and
@@ -750,6 +815,36 @@ class SqliteBackend(DiskBackend):
                 raise FileNotFoundError(_no_store_at(self.storage_path)) from exc
         return self._connect(self.storage_path)
 
+    def _one_key(self, key):
+        """The ``WHERE`` clause and parameters naming exactly ``key``.
+
+        ``key = ?`` is not that clause, for two reasons that pull in opposite
+        directions and were each discovered separately on ``has``. The column
+        is declared ``TEXT``, so its affinity converts the probe on the way
+        into the comparison -- ``1`` matches the row ``keys()`` reports as
+        ``'1'``, two distinct keys reading as one. And ``=`` is never true of
+        ``NULL``, so the one key SQLite stores as ``NULL`` matches nothing at
+        all. Comparing the stored type with the probe's fixes the first and
+        asking for ``NULL`` by name fixes the second, both while still
+        seeking on the primary key index.
+
+        Shared rather than written out at each call because the three
+        statements that name a single key have to mean the same key by it.
+        They did not: ``has`` was given this rule and ``deserialize`` and
+        ``del_item`` were left on ``key = ?``, so ``has(1)`` answered ``False``
+        for a store holding ``'1'`` while ``deserialize(1)`` returned its
+        value and ``del_item(1)`` **removed that row** -- a key the backend
+        says it does not have, deleting one it does. A stored ``None`` broke
+        the other way: ``keys()`` reported it and ``has`` found it, while
+        ``deserialize`` raised ``KeyError`` and ``del_item`` removed nothing.
+
+        Refusing a non-string key outright, rather than answering about it
+        consistently, is issue 7.1's.
+        """
+        if key is None:
+            return "key IS NULL", ()
+        return "key = ? AND typeof(key)=typeof(?)", (key, key)
+
     def serialize(self, key, value):
         self._refuse_write()
         json_value = json.dumps(value)
@@ -759,15 +854,17 @@ class SqliteBackend(DiskBackend):
         self.conn.commit()
 
     def deserialize(self, key):
-        self.cursor.execute("SELECT value FROM data WHERE key=?", (key,))
+        where, params = self._one_key(key)
+        self.cursor.execute(f"SELECT value FROM data WHERE {where}", params)
         result = self.cursor.fetchone()
         if result:
             return json.loads(result[0])
         raise KeyError(key)
-    
+
     def del_item(self, key):
         self._refuse_write()
-        self.cursor.execute("DELETE FROM data WHERE key=?", (key,))
+        where, params = self._one_key(key)
+        self.cursor.execute(f"DELETE FROM data WHERE {where}", params)
         self.conn.commit()
 
     def keys(self):
@@ -777,27 +874,12 @@ class SqliteBackend(DiskBackend):
     def has(self, key) -> bool:
         """One indexed probe. ``key`` is the primary key, so this is a seek.
 
-        ``typeof`` as well as value, because ``=`` alone is not key identity
-        here. The column is declared ``TEXT``, so its affinity converts an
-        integer to text on the way in *and* on the way into a comparison:
-        writing ``1`` stores ``'1'``, and probing with ``1`` then matches the
-        row that ``keys()`` reports as ``'1'``. Two distinct keys would read as
-        one, and ``len()`` would be short by one for every such pair. Comparing
-        the stored type with the probe's rejects that while still seeking on
-        the primary key index. Non-string keys are issue 7.1's to refuse; what
-        matters here is that this answers what ``keys()`` reports.
-
-        ``None`` is asked separately because it is the one key whose match
-        cannot be expressed as a comparison: ``=`` is never true of ``NULL``.
-        It is also the reason the comparison is ``=`` and not ``IS``. The
-        driver binds more than ``None`` to ``NULL`` -- ``float("nan")`` is the
-        one measured -- and ``IS`` made every such probe match a stored
-        ``None``, reporting a key ``keys()`` does not list and, through
-        ``Store.count``, losing a distinct cached key from ``len()``. With
-        ``=`` those probes find nothing, which is what the listing says: a
-        ``NaN`` written as a key was bound to ``NULL`` on the way in too, so
-        ``keys()`` reports ``None`` and never ``NaN``. Refusing such a key
-        outright is issue 7.1's.
+        :meth:`_one_key` is why this answers what ``keys()`` reports, and the
+        reasoning for both halves of it lives there. The part that is this
+        method's alone is the consequence of getting it wrong here: two keys
+        reading as one cost ``len()`` a key through ``Store.count``, and
+        ``float("nan")`` -- which the driver binds to ``NULL`` like ``None``
+        -- reported a key the listing does not contain.
 
         A key the driver cannot bind raises ``sqlite3.ProgrammingError``, which
         is this backend's spelling of "cannot name that key". ``SELECT 1`` is
@@ -805,16 +887,10 @@ class SqliteBackend(DiskBackend):
         closed connection, and from a cursor reached off its own thread.
         """
         def probe():
-            if key is None:
-                self.cursor.execute(
-                    "SELECT 1 FROM data WHERE key IS NULL LIMIT 1"
-                )
-            else:
-                self.cursor.execute(
-                    "SELECT 1 FROM data WHERE key = ? AND typeof(key)=typeof(?) "
-                    "LIMIT 1",
-                    (key, key),
-                )
+            where, params = self._one_key(key)
+            self.cursor.execute(
+                f"SELECT 1 FROM data WHERE {where} LIMIT 1", params
+            )
             return self.cursor.fetchone() is not None
 
         return _absent_if_unnameable(
@@ -892,6 +968,7 @@ class SqliteBackend(DiskBackend):
         caller may well have passed a ``Path``. Decoded once rather than
         assumed to be a string.
         """
+        self._refuse_destroy()
         self.close()
         path = os.fsdecode(self.storage_path)
         # Not through a link. SQLite resolves one, so a store opened as
@@ -931,18 +1008,47 @@ class PickleBackend(DiskBackend):
         with open(os.path.join(self.storage_path, key), "wb") as f:
             pickle.dump(value, f)
 
+    def _entry_path(self, key):
+        """Where this key's entry lives, or ``None`` if the key names none.
+
+        ``None`` for exactly the keys :func:`_names_one_entry` rejects, which
+        is the answer ``has`` already gives about them: a key that cannot name
+        an entry in this store cannot have one, so there is nothing to read
+        and nothing to remove. Joining the path anyway is how
+        ``del_item("../outsider")`` **removed a file a directory above the
+        store** while ``has`` reported the key absent -- measured, on a
+        neighbour's file that had nothing to do with any store. The containment
+        rule was applied to the probe and to nothing else, so the one call
+        that acts on a key went on deriving a location from it unchecked.
+
+        The write side is deliberately not routed through here.
+        ``serialize("../escaped", v)`` still escapes, which is the defect
+        ``test_key_traversal_is_neutralised`` pins against issue 7.1; closing
+        it here would answer half of that spec in the backend that should be
+        refusing the key outright.
+        """
+        if not _names_one_entry(key):
+            return None
+        return os.path.join(self.storage_path, key)
+
     def deserialize(self, key):
+        path = self._entry_path(key)
+        if path is None:
+            raise KeyError(key)
         try:
-            with open(os.path.join(self.storage_path, key), "rb") as f:
+            with open(path, "rb") as f:
                 return pickle.load(f)
         except FileNotFoundError:
             self._refuse_if_the_store_is_gone()
             raise KeyError(key)
-        
+
     def del_item(self, key):
         self._refuse_write()
+        path = self._entry_path(key)
+        if path is None:
+            return
         try:
-            os.remove(os.path.join(self.storage_path, key))
+            os.remove(path)
         except FileNotFoundError:
             pass
 
@@ -974,6 +1080,7 @@ class PickleBackend(DiskBackend):
             return sum(1 for _ in entries)
 
     def destroy(self):
+        self._refuse_destroy()
         shutil.rmtree(self.storage_path)
 
 
@@ -992,18 +1099,25 @@ class Hdf5Backend(DiskBackend):
         without allowing a write, which is what an unpickled store gets.
 
         **Across processes this backend is readers-only, and only while
-        nothing writes.** HDF5 has no multi-process consistency story short of
-        SWMR, which this backend does not use: it needs the writer to open the
-        file in SWMR mode and to flush at every point readers may observe, and
-        the readers to reopen to see anything new. Without it, one writer and
-        one reader on the same file produce reads from a half-updated b-tree,
-        which is corruption that reports itself as data. What makes that
-        survivable here is HDF5's own file locking plus the read-only mode an
-        unpickled store carries: a child that opens a file the parent still
-        holds for writing is refused by the library, with an ``OSError`` naming
-        the lock, rather than quietly reading through it. Workers reading a
-        store nobody is writing is the supported arrangement; anything else
-        raises.
+        nothing writes.** HDF5 has no multi-process consistency story that
+        covers what this backend does. SWMR is the one it offers, and it does
+        not fit: its guarantee is about appending to an existing dataset,
+        while every write here creates or deletes a link in the root group.
+        Measured under a writer doing that, a SWMR reader failed 200 times out
+        of 200 with ``Link iteration failed (fractal heap object offset too
+        large)`` -- ``keys()`` walks the group's fractal heap, which is
+        precisely what is not covered. It would also be a create-time
+        decision: the superblock version is fixed when the file is made, no
+        existing store can be converted, and new ones would carry an HDF5 1.10
+        floor. So this backend does not use it, and a reader that overlaps a
+        writer remains out of contract.
+
+        What holds that line is the read-only mode an unpickled store carries
+        and HDF5's own lock, which refuses a second *writer* on the same path.
+        What the lock does not distinguish is a writer with work left from one
+        merely holding a handle, and it refused readers for both --
+        :meth:`DiskBackend.__getstate__` releases the handle so the second of
+        those two is allowed, since it is the supported arrangement.
         """
         if h5py is None:
             raise ImportError("h5py is required for Hdf5Backend but is not installed.")
@@ -1012,7 +1126,17 @@ class Hdf5Backend(DiskBackend):
 
     @property
     def file(self):
-        """The open file, opened on first use.
+        """The open file, reopened on first use when there is none.
+
+        Not lazy construction, for the reason :attr:`SqliteBackend.conn`
+        gives: ``__init__`` is where ``mode`` is enforced, and a deferred open
+        would let ``Hdf5Backend(path, mode="r+")`` succeed on a missing store.
+
+        Reopening here is what makes :meth:`_release_handle` safe to call on a
+        store that is still in use. The parent lets go of its handle when the
+        store is pickled and takes another one at its next read or write,
+        which is the whole mechanism -- there is no close, and nothing to
+        undo.
 
         An ``h5py.File`` cannot be pickled, so an unpickled instance arrives
         without one and opens it here -- in the process that is about to read.
@@ -1028,6 +1152,37 @@ class Hdf5Backend(DiskBackend):
         if self.__dict__.get("_file") is None:
             self._file = self._open()
         return self._file
+
+    def _release_handle(self) -> None:
+        """Close the file, so a reader in another process can get in.
+
+        Closing is also what makes the data safe to read, and no separate
+        flush is needed for it: nothing else in this backend flushes, and a
+        store of 50 keys measured 8976 bytes on disk with the handle open and
+        25152 after the close, with a child seeing all 50. Reaching the same
+        arrangement by *unlocking* an open handle rather than closing it is
+        the version that is not safe -- measured, the first cross-process read
+        came back ``OSError: Unable to synchronously open file (bad object
+        header version number)``, a half-written header read as data.
+
+        ``_file`` is cleared rather than left as a closed handle, because
+        :attr:`file` reads ``None`` as "open one" and a closed handle as
+        nothing of the kind -- leaving one in place sends the next read
+        through a file that is no longer open.
+
+        Read through ``__dict__`` rather than the property, which would open a
+        handle in order to let go of it. Nothing checks whether that handle is
+        already closed: ``h5py`` tolerates a second ``close``, and a closed
+        handle only ever accompanies ``_closed``, which refuses before the
+        property can reopen anything. An explicit check for it was written
+        here and measured to change no answer, which is the argument for not
+        having one.
+        """
+        handle = self.__dict__.get("_file")
+        if handle is None:
+            return
+        handle.close()
+        self._file = None
 
     def _open(self):
         """Open the file, translating h5py's refusals as ``__init__`` always has.
@@ -1084,6 +1239,14 @@ class Hdf5Backend(DiskBackend):
         """
         Read data and use the 'python_type' attribute to cast it back correctly.
         """
+        if not _names_one_hdf5_dataset(key):
+            # The same rule ``has`` answers by. Without it ``"a/b"`` reached a
+            # member of group ``"a"`` that ``keys()`` -- root members only --
+            # does not list, so a key the backend reports absent could still
+            # be read, and ``del_item`` could still remove it. Contained
+            # inside the file, unlike the two file-per-key backends, and the
+            # same disagreement.
+            raise KeyError(key)
         try:
             dataset = self.file[key]
             type_name = dataset.attrs.get('python_type')
@@ -1106,6 +1269,8 @@ class Hdf5Backend(DiskBackend):
         
     def del_item(self, key):
         self._refuse_write()
+        if not _names_one_hdf5_dataset(key):
+            return
         try:
             del self.file[key]
         except KeyError:
@@ -1154,6 +1319,7 @@ class Hdf5Backend(DiskBackend):
         self._closed = True
 
     def destroy(self):
+        self._refuse_destroy()
         self.close()
         os.remove(self.storage_path)
 
@@ -1166,23 +1332,52 @@ class JSONBackend(DiskBackend):
     def _file_path(self, key):
         return os.path.join(self.storage_path, f"{key}.json")
 
+    def _entry_path(self, key):
+        """Where this key's entry lives, or ``None`` if the key names none.
+
+        ``None`` for exactly the keys :func:`_names_one_entry` rejects, which
+        is the answer ``has`` already gives about them: a key that cannot name
+        an entry in this store cannot have one, so there is nothing to read
+        and nothing to remove. Joining the path anyway is how
+        ``del_item("../outsider")`` **removed a file a directory above the
+        store** while ``has`` reported the key absent -- measured, on a
+        neighbour's file that had nothing to do with any store. The containment
+        rule was applied to the probe and to nothing else, so the one call
+        that acts on a key went on deriving a location from it unchecked.
+
+        The write side is deliberately not routed through here.
+        ``serialize("../escaped", v)`` still escapes, which is the defect
+        ``test_key_traversal_is_neutralised`` pins against issue 7.1; closing
+        it here would answer half of that spec in the backend that should be
+        refusing the key outright.
+        """
+        if not _names_one_entry(key):
+            return None
+        return self._file_path(key)
+
     def serialize(self, key, value):
         self._refuse_write()
         with open(self._file_path(key), "w") as f:
             json.dump(value, f)
 
     def deserialize(self, key):
+        path = self._entry_path(key)
+        if path is None:
+            raise KeyError(key)
         try:
-            with open(self._file_path(key), "r") as f:
+            with open(path, "r") as f:
                 return json.load(f)
         except FileNotFoundError:
             self._refuse_if_the_store_is_gone()
             raise KeyError(key)
-        
+
     def del_item(self, key):
         self._refuse_write()
+        path = self._entry_path(key)
+        if path is None:
+            return
         try:
-            os.remove(self._file_path(key))
+            os.remove(path)
         except FileNotFoundError:
             pass
 
@@ -1206,4 +1401,5 @@ class JSONBackend(DiskBackend):
             return sum(1 for _ in entries)
     
     def destroy(self):
+        self._refuse_destroy()
         shutil.rmtree(self.storage_path)
