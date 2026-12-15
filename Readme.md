@@ -109,8 +109,17 @@ Notes:
 ## Cleanup and lifecycle
 
 - `close()` on an `EffiDict` currently **destroys** the storage rather than just releasing
-  it, so a store you want to keep should not be closed. Separating the two is in progress;
-  until then, use `backend.close()` to release handles and leave the data in place.
+  it. Separating the two is in progress.
+- Until it is, **an `EffiDict` cannot hand a store to a later run.** Not closing it is not
+  enough: `__del__` calls the same destructive `close()`, so the storage goes when the
+  object is collected — including at interpreter shutdown, with the object still
+  referenced. There is no sequence of calls that avoids this today.
+- `backend.close()` is not a way around it. It releases the handle, but it does not write
+  out values still held in the cache, and it does nothing about the `__del__` above: values
+  that never spilled are lost, and the store is deleted afterwards regardless.
+- A backend used on its own does persist. `SqliteBackend(path)` written to directly, then
+  closed, is still there for the next process — it is the facade that destroys, not the
+  backend.
 - Automatic cleanup during object destruction is best-effort only.
 
 ## License

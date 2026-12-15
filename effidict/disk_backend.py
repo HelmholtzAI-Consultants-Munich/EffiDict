@@ -89,6 +89,46 @@ def _names_one_entry(key) -> bool:
     )
 
 
+def _names_one_hdf5_dataset(key) -> bool:
+    """Whether ``key`` could name a single dataset directly in the file's root.
+
+    HDF5 is not a filesystem, and only some of the filesystem's special names
+    mean anything inside one. ``"/"`` separates groups, so ``"a/b"`` reaches a
+    member of group ``"a"`` while ``keys()`` -- root members only -- reports
+    ``"a"``; ``"."`` and ``"/"`` name the root group itself, which ``in``
+    answers ``True`` for and ``keys()`` never lists. All of those have to go,
+    for the same reason every rule here exists: ``has`` answers what ``keys``
+    reports.
+
+    ``".."`` is none of them. Measured, it is an ordinary dataset name -- it
+    can be created, ``keys()`` lists it, and ``in`` finds it -- so the
+    filesystem's rule, which reads it as the parent directory, made ``has``
+    deny a key the store really held. ``keys()`` listed it while ``has`` said
+    no, which left ``del d[".."]`` raising ``KeyError`` on a disk-only key and
+    ``len()`` counting a dual-resident one twice.
+
+    The NUL is here rather than left to :func:`_absent_if_unnameable`, which
+    is where the other three backends' belongs. That backstop reads a refusal,
+    and h5py does not refuse: it truncates, both the name it stores and the
+    probe it is asked about. A key of ``"a"``, a NUL and ``"b"`` leaves a
+    dataset called ``"a"`` that ``keys()`` reports as ``"a"``, and asking for
+    that same key then finds it -- the disagreement again, arrived at by
+    silence instead of by a rule. ``os.stat`` raises ``ValueError`` on a NUL, which is why the
+    note on :func:`_names_one_entry` could measure an explicit check as
+    changing no answer there; nothing measured it here.
+
+    Separate from :func:`_names_one_entry` rather than a flag on it: the two
+    answer to different stores, and the one thing they must not do is drift
+    into a single rule that is right for neither.
+    """
+    return (
+        isinstance(key, str)
+        and key not in ("", os.curdir)
+        and "/" not in key
+        and "\x00" not in key
+    )
+
+
 def _absent_if_unnameable(probe, without_the_key):
     """Run ``probe``, reading "this backend cannot name that key" as absence.
 
@@ -104,9 +144,12 @@ def _absent_if_unnameable(probe, without_the_key):
     know, not ours. A lone surrogate is a ``UnicodeEncodeError``, from
     ``stat``, from h5py and from the SQLite driver alike; it is a
     ``ValueError`` subclass, which is also what an embedded NUL raises. A key
-    of a type the driver cannot bind at all is ``sqlite3.ProgrammingError``.
+    of a type the driver cannot bind at all is ``sqlite3.ProgrammingError``,
+    and an integer outside SQLite's signed 64-bit range is ``OverflowError``
+    -- a separate class for the same answer, because the driver reaches the
+    binding and then cannot express the value, rather than refusing the type.
 
-    Neither of those two classes is raised only about keys, which is what
+    None of those classes is raised only about keys, which is what
     ``without_the_key`` is for: h5py raises the same ``ValueError`` for a file
     that has been closed, and sqlite3 the same ``ProgrammingError`` for a
     closed connection or a cursor reached from another thread. Nothing in the
@@ -119,7 +162,7 @@ def _absent_if_unnameable(probe, without_the_key):
     """
     try:
         return probe()
-    except (ValueError, sqlite3.ProgrammingError):
+    except (ValueError, OverflowError, sqlite3.ProgrammingError):
         if _still_answers(without_the_key):
             return False
         raise
@@ -744,17 +787,34 @@ class SqliteBackend(DiskBackend):
         the primary key index. Non-string keys are issue 7.1's to refuse; what
         matters here is that this answers what ``keys()`` reports.
 
+        ``None`` is asked separately because it is the one key whose match
+        cannot be expressed as a comparison: ``=`` is never true of ``NULL``.
+        It is also the reason the comparison is ``=`` and not ``IS``. The
+        driver binds more than ``None`` to ``NULL`` -- ``float("nan")`` is the
+        one measured -- and ``IS`` made every such probe match a stored
+        ``None``, reporting a key ``keys()`` does not list and, through
+        ``Store.count``, losing a distinct cached key from ``len()``. With
+        ``=`` those probes find nothing, which is what the listing says: a
+        ``NaN`` written as a key was bound to ``NULL`` on the way in too, so
+        ``keys()`` reports ``None`` and never ``NaN``. Refusing such a key
+        outright is issue 7.1's.
+
         A key the driver cannot bind raises ``sqlite3.ProgrammingError``, which
         is this backend's spelling of "cannot name that key". ``SELECT 1`` is
         what settles that it was the key: the same class comes back from a
         closed connection, and from a cursor reached off its own thread.
         """
         def probe():
-            self.cursor.execute(
-                "SELECT 1 FROM data WHERE key IS ? AND typeof(key)=typeof(?) "
-                "LIMIT 1",
-                (key, key),
-            )
+            if key is None:
+                self.cursor.execute(
+                    "SELECT 1 FROM data WHERE key IS NULL LIMIT 1"
+                )
+            else:
+                self.cursor.execute(
+                    "SELECT 1 FROM data WHERE key = ? AND typeof(key)=typeof(?) "
+                    "LIMIT 1",
+                    (key, key),
+                )
             return self.cursor.fetchone() is not None
 
         return _absent_if_unnameable(
@@ -1057,10 +1117,12 @@ class Hdf5Backend(DiskBackend):
     def has(self, key) -> bool:
         """One membership test on the open file -- no listing of its members.
 
-        ``_names_one_entry`` because h5py reads a separator as a path inside
-        the file, so ``"a/b"`` can be found while ``keys()`` -- top-level
+        ``_names_one_hdf5_dataset`` because h5py reads a separator as a path
+        inside the file, so ``"a/b"`` can be found while ``keys()`` -- top-level
         members only -- reports ``"a"``. Contained, unlike the two
-        file-per-key backends, but the same disagreement.
+        file-per-key backends, but the same disagreement -- and by HDF5's
+        naming rules rather than the filesystem's, which do not apply here and
+        cost ``".."`` its answer when they were borrowed.
 
         The closed-file check is not redundant: h5py's ``in`` answers ``False``
         on a closed file instead of refusing, which is the predicate issue
@@ -1072,7 +1134,7 @@ class Hdf5Backend(DiskBackend):
                 raise ValueError(f"no open HDF5 file at {self.storage_path!r}")
             return key in self.file
 
-        return _names_one_entry(key) and _absent_if_unnameable(
+        return _names_one_hdf5_dataset(key) and _absent_if_unnameable(
             probe, lambda: len(self.file)
         )
 

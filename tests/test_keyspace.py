@@ -480,6 +480,39 @@ def test_empty_and_overlong_keys(request, backend_cls, probe_backend, label):
     assert _roundtrip(probe_backend, KEY_PROBES[label]) == "ok"
 
 
+@pytest.mark.parametrize("label", sorted(KEY_PROBES))
+def test_has_agrees_with_keys_about_every_probe(probe_backend, label):
+    """Whatever a probe key becomes on the way in, ``has`` must match the listing.
+
+    The round-trip specs above ask whether a key survives. This asks the
+    narrower question that still has to hold when it does not: a backend may
+    refuse the key, mangle it, or store it faithfully -- all three are answers
+    issue 7.1 will revisit -- but ``has`` and ``keys`` must give the same
+    account of what is in the store, because what is built on them assumes it.
+    ``Store.count`` counts a cached key only when the backend says it does not
+    have it, and ``Store.delete`` refuses a key the store says it lacks.
+
+    Regression. HDF5's ``has`` borrowed the filesystem's name rule and read
+    ``".."`` as the parent directory. HDF5 is not a filesystem and ``".."`` is
+    an ordinary dataset name there -- ``BROKEN_KEYS`` above says as much,
+    listing only the two file-per-key backends as broken for ``dotdot``, and
+    ``test_key_table_matches_reality`` re-derives that every run. ``keys()``
+    reported the key while ``has`` denied it, which left ``del d['..']``
+    raising ``KeyError`` on a key the store held and ``len()`` counting a
+    dual-resident one twice.
+    """
+    key = KEY_PROBES[label]
+    try:
+        probe_backend.serialize(key, "v")
+    except Exception:  # noqa: BLE001 - refusing the key is one of the answers
+        return
+
+    assert probe_backend.has(key) is (key in probe_backend.keys()), (
+        f"has({key!r}) said {probe_backend.has(key)} while keys() reports "
+        f"{probe_backend.keys()}"
+    )
+
+
 # --------------------------------------------------------------------------
 # self-check: the tables above must keep matching reality
 # --------------------------------------------------------------------------

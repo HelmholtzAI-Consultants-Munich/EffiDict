@@ -556,14 +556,18 @@ def test_has_does_not_answer_for_anything_outside_the_store(backend, storage_dir
 #: Keys no backend can store, each refused by a different layer: ``os.stat``
 #: raises ``ValueError`` for the NUL and ``ENAMETOOLONG`` for the long name,
 #: while the surrogate is a ``UnicodeEncodeError`` from the filesystem, h5py and
-#: the SQLite driver alike. The two non-strings are there because a driver that
-#: cannot bind the type refuses later than one that cannot encode it.
+#: the SQLite driver alike. The non-strings are there because a driver that
+#: cannot bind the type refuses later than one that cannot encode it -- and
+#: ``huge_int`` later still: its type binds, and the driver then finds the
+#: value will not fit SQLite's signed 64-bit integer and raises
+#: ``OverflowError``, which is neither of the classes the other four arrive as.
 UNNAMEABLE_KEYS = {
     "nul": "a\x00b",
     "surrogate": "a\ud800b",
     "overlong": "x" * 300,
     "tuple": (1, 2),
     "object": object(),
+    "huge_int": 10**100,
 }
 
 
@@ -662,6 +666,35 @@ def test_has_agrees_with_keys_about_a_key_stored_as_null(backend):
 
     assert backend.has(None) is (None in backend.keys()), (
         f"has(None) said {backend.has(None)} while keys() reports "
+        f"{backend.keys()}"
+    )
+
+
+def test_has_does_not_match_a_null_key_with_a_probe_that_is_not_none(backend):
+    """A probe the driver stores as ``NULL`` must not find a stored ``None``.
+
+    Regression, and SQLite is where it bit. ``key`` is a ``TEXT PRIMARY KEY``
+    column that accepts ``NULL``, and the driver binds more than ``None`` to
+    ``NULL`` -- ``float("nan")`` is the one measured. The membership query
+    asked ``key IS ?``, which is true of ``NULL IS NULL``, so every such probe
+    matched a stored ``None``: ``has`` reported a key ``keys()`` does not list,
+    and ``Store.count`` dropped a distinct cached key from ``len()`` for
+    believing the backend already held it.
+
+    Asked against ``keys()`` rather than a literal ``False``, for the reason
+    the ``None`` spec above gives: what each backend makes of a non-string key
+    is its own business and every one of those answers is legitimate. The two
+    disagreeing is not.
+    """
+    try:
+        backend.serialize(None, "stored under a null key")
+    except Exception:  # noqa: BLE001 - refusing the key is a legitimate answer
+        return
+
+    probe = float("nan")
+
+    assert backend.has(probe) is (probe in backend.keys()), (
+        f"has(nan) said {backend.has(probe)} while keys() reports "
         f"{backend.keys()}"
     )
 
