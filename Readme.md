@@ -130,7 +130,9 @@ Notes:
   reader while any writer holds the file. The original is not closed — its next read or
   write opens a handle again — but **a writer that keeps writing while workers read is
   still outside what this backend supports**, on HDF5 and in general. Write, hand the
-  store out, then read.
+  store out, then read. Pickling from one thread while another reads or writes the same
+  store is safe: the release waits for the operation in flight rather than closing the
+  file underneath it.
 - Automatic cleanup during object destruction is best-effort only.
 
 ## License

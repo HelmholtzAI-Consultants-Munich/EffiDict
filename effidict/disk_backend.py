@@ -10,6 +10,7 @@ import pickle
 import shutil
 import stat
 import tempfile
+import threading
 import urllib.parse
 import ast
 
@@ -1122,7 +1123,42 @@ class Hdf5Backend(DiskBackend):
         if h5py is None:
             raise ImportError("h5py is required for Hdf5Backend but is not installed.")
         super().__init__(storage_path, mode)
+        # Guards ``_file`` against the one thing that takes it away while
+        # another thread is using it. :meth:`DiskBackend.__getstate__` calls
+        # :meth:`_release_handle` from wherever ``pickle`` was called, which is
+        # not under :class:`Store`'s lock and cannot be made to run under it:
+        # measured, ``Store.__getstate__`` has returned before this backend's
+        # is entered, so a lock taken there covers the state copy and nothing
+        # else. Unsynchronised, a reader that had already reached through
+        # :attr:`file` went on using a handle the pickling thread closed --
+        # four reader threads against one ``pickle.dumps`` failed on the first
+        # pickle with ``RuntimeError: Unable to synchronously get dataspace
+        # (identifier is not of specified type)``.
+        #
+        # A plain lock, as in :class:`Store` and for the same kind of reason:
+        # nothing here re-acquires it. Each operation below takes it once,
+        # across its whole body, and calls none of the others; the property
+        # that hands the handle out takes nothing, so reaching :attr:`file`
+        # three times inside one operation is three plain attribute lookups.
+        # A reentrant one was written and measured to change no answer.
+        #
+        # HDF5-only, like the handle itself: the other three backends hold
+        # nothing between calls, which is the same reason ``_release_handle``
+        # is a no-op for them.
+        self._handle_lock = threading.Lock()
         self._file = self._open()
+
+    def __setstate__(self, state):
+        """Take the path and the mode as the base class does, and a new lock.
+
+        A lock is not picklable, and would mean nothing on the other side of a
+        process boundary if it were. The copy arrives with no handle to guard
+        -- :meth:`DiskBackend.__getstate__` sends three plain values -- but it
+        will open one of its own at its first read, so the lock that guards it
+        has to be made here.
+        """
+        super().__setstate__(state)
+        self._handle_lock = threading.Lock()
 
     @property
     def file(self):
@@ -1146,6 +1182,14 @@ class Hdf5Backend(DiskBackend):
         refusal is h5py's own class for a file that is no longer open, which
         is also what ``_absent_if_unnameable`` reads as "the handle, not the
         key" -- so ``has`` refuses here rather than reporting absence.
+
+        ``_handle_lock`` is the caller's to hold, not this property's. What
+        comes back outlives the lookup -- every operation below goes on to use
+        datasets reached through it, and closing the file invalidates those
+        too -- so a lock taken and dropped inside these few lines would guard
+        the one step that was never in danger. Each operation holds it across
+        its whole body instead, which is also what keeps two threads from
+        reaching the reopen below at the same time.
         """
         if self._closed:
             raise ValueError(f"the HDF5 file at {self.storage_path!r} is closed")
@@ -1177,12 +1221,20 @@ class Hdf5Backend(DiskBackend):
         property can reopen anything. An explicit check for it was written
         here and measured to change no answer, which is the argument for not
         having one.
+
+        Under ``_handle_lock``, because this is the only place that takes a
+        handle away from an operation that may be part-way through using it,
+        and it runs from ``__getstate__`` on whichever thread called
+        ``pickle`` -- see where the lock is made for what that measured.
+        Waiting here is the whole of the fix: a read already in flight
+        finishes against the handle it has, and the release follows it.
         """
-        handle = self.__dict__.get("_file")
-        if handle is None:
-            return
-        handle.close()
-        self._file = None
+        with self._handle_lock:
+            handle = self.__dict__.get("_file")
+            if handle is None:
+                return
+            handle.close()
+            self._file = None
 
     def _open(self):
         """Open the file, translating h5py's refusals as ``__init__`` always has.
@@ -1220,64 +1272,68 @@ class Hdf5Backend(DiskBackend):
         """
         Store data and its Python type as an HDF5 attribute.
         """
-        self._refuse_write()
-        if key in self.file:
-            del self.file[key] 
+        with self._handle_lock:
+            self._refuse_write()
+            if key in self.file:
+                del self.file[key] 
 
-        type_name = type(value).__name__
+            type_name = type(value).__name__
         
-        if value is None:
-            ds = self.file.create_dataset(key, data=h5py.Empty("f"))
-        elif isinstance(value, (dict, list, tuple)):
-            ds = self.file.create_dataset(key, data=repr(value))
-        else:
-            ds = self.file.create_dataset(key, data=value)
+            if value is None:
+                ds = self.file.create_dataset(key, data=h5py.Empty("f"))
+            elif isinstance(value, (dict, list, tuple)):
+                ds = self.file.create_dataset(key, data=repr(value))
+            else:
+                ds = self.file.create_dataset(key, data=value)
             
-        ds.attrs['python_type'] = type_name
+            ds.attrs['python_type'] = type_name
 
     def deserialize(self, key):
         """
         Read data and use the 'python_type' attribute to cast it back correctly.
         """
-        if not _names_one_hdf5_dataset(key):
-            # The same rule ``has`` answers by. Without it ``"a/b"`` reached a
-            # member of group ``"a"`` that ``keys()`` -- root members only --
-            # does not list, so a key the backend reports absent could still
-            # be read, and ``del_item`` could still remove it. Contained
-            # inside the file, unlike the two file-per-key backends, and the
-            # same disagreement.
-            raise KeyError(key)
-        try:
-            dataset = self.file[key]
-            type_name = dataset.attrs.get('python_type')
+        with self._handle_lock:
+            if not _names_one_hdf5_dataset(key):
+                # The same rule ``has`` answers by. Without it ``"a/b"`` reached a
+                # member of group ``"a"`` that ``keys()`` -- root members only --
+                # does not list, so a key the backend reports absent could still
+                # be read, and ``del_item`` could still remove it. Contained
+                # inside the file, unlike the two file-per-key backends, and the
+                # same disagreement.
+                raise KeyError(key)
+            try:
+                dataset = self.file[key]
+                type_name = dataset.attrs.get('python_type')
 
-            if type_name is None:
-                raise TypeError(f"Dataset for key '{key}' is missing 'python_type' attribute.")
+                if type_name is None:
+                    raise TypeError(f"Dataset for key '{key}' is missing 'python_type' attribute.")
 
-            if type_name == 'NoneType':
-                return None
-            elif type_name in ('dict', 'list', 'tuple'):
-                str_data = dataset.asstr()[()]
-                return ast.literal_eval(str_data)
-            elif type_name == 'str':
-                return dataset.asstr()[()]
-            else: 
-                return dataset[()]
+                if type_name == 'NoneType':
+                    return None
+                elif type_name in ('dict', 'list', 'tuple'):
+                    str_data = dataset.asstr()[()]
+                    return ast.literal_eval(str_data)
+                elif type_name == 'str':
+                    return dataset.asstr()[()]
+                else: 
+                    return dataset[()]
 
-        except KeyError:
-            raise KeyError(key)
+            except KeyError:
+                raise KeyError(key)
         
     def del_item(self, key):
-        self._refuse_write()
-        if not _names_one_hdf5_dataset(key):
-            return
-        try:
-            del self.file[key]
-        except KeyError:
-            pass
+        with self._handle_lock:
+            self._refuse_write()
+            if not _names_one_hdf5_dataset(key):
+                return
+            try:
+                del self.file[key]
+            except KeyError:
+                pass
 
     def keys(self):
-        return list(self.file.keys())
+        with self._handle_lock:
+            return list(self.file.keys())
 
     def has(self, key) -> bool:
         """One membership test on the open file -- no listing of its members.
@@ -1294,17 +1350,19 @@ class Hdf5Backend(DiskBackend):
         2.1's fifth finding removed wearing a different coat -- ``keys()``
         raises there, so the two would disagree about a store neither can read.
         """
-        def probe():
-            if not self.file:
-                raise ValueError(f"no open HDF5 file at {self.storage_path!r}")
-            return key in self.file
+        with self._handle_lock:
+            def probe():
+                if not self.file:
+                    raise ValueError(f"no open HDF5 file at {self.storage_path!r}")
+                return key in self.file
 
-        return _names_one_hdf5_dataset(key) and _absent_if_unnameable(
-            probe, lambda: len(self.file)
-        )
+            return _names_one_hdf5_dataset(key) and _absent_if_unnameable(
+                probe, lambda: len(self.file)
+            )
 
     def count(self) -> int:
-        return len(self.file)
+        with self._handle_lock:
+            return len(self.file)
     
     def close(self) -> None:
         """Close the file. ``h5py`` tolerates a second call.
@@ -1312,6 +1370,16 @@ class Hdf5Backend(DiskBackend):
         Through ``__dict__`` rather than the property, so closing a store that
         was unpickled and never read does not open it first -- and the flag is
         set either way, because that store has no handle to carry the fact.
+
+        The one handle operation that does **not** take ``_handle_lock``, and
+        deliberately. This is a caller saying the store is over; the lock is
+        there for :meth:`_release_handle`, which takes the handle away behind
+        an operation's back while the store goes on being used. Excluding a
+        read from a close would only change which refusal reaches a caller who
+        ended their own store underneath themselves, since the read after it
+        is refused anyway -- and measured, the lock was written here and no
+        spec could tell the difference. A close racing a release is safe in
+        its own right: ``h5py`` tolerates the second ``close``.
         """
         handle = self.__dict__.get("_file")
         if handle is not None:

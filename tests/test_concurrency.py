@@ -21,7 +21,12 @@ up on *every* run, so only deterministic probes get one. Measured here:
   is left of it is HDF5 alone, refusing a second process by its own file lock
   3/3 -- deterministic, so strict, and applied to that backend only;
 * the 8-thread race fails 5/5 at high cache pressure but is still a race --
-  non-strict, with the deterministic pins named.
+  non-strict, with the deterministic pins named;
+* a read or a write holding the HDF5 handle while the store was pickled lost
+  the handle underneath it -- 4 reader threads against one ``pickle.dumps``
+  failed on the first pickle -- and the two specs that pin it park the
+  operation on an event rather than racing it, so they are deterministic and
+  carry no marker.
 
 The three multiprocess specs are written against the Phase 5b contract and stay
 ``xfail`` rather than skipped, so the boundary is documented rather than hidden.
@@ -667,6 +672,170 @@ def test_a_pickled_backend_is_readable_while_the_original_is_alive(
             "the parent could not write after handing the store out"
         )
     finally:
+        release_store(backend)
+
+
+#: How long a handle release that nothing excludes is given to get through.
+#: A liveness bound in one direction only: the two specs below assert what the
+#: operation in flight returned, never how long anything took, so a release
+#: slower than this makes them miss a defect rather than report one that is
+#: not there. Measured, an unexcluded release finished in under a millisecond.
+RELEASE_SECONDS = 1.0
+
+
+def _hdf5_only(test):
+    """Apply the skip the matrix fixture gives HDF5, to an unparametrized spec.
+
+    The two specs below are HDF5's alone -- it is the only backend that holds
+    a handle between calls, so it is the only one with a handle to lose -- and
+    parametrizing over a single backend to get the skip would only hide that.
+    The reason still comes from ``backend_marks``, so an optional dependency
+    is declared in one place.
+    """
+    for mark in backend_marks(Hdf5Backend):
+        test = mark(test)
+    return test
+
+
+class _PausingHdf5Backend(Hdf5Backend):
+    """An ``Hdf5Backend`` that can be parked once with a handle in hand.
+
+    The window this stands for is a few bytecodes wide: an operation reaches
+    through :attr:`Hdf5Backend.file`, and everything it does next -- a
+    dataset, its attributes, its values -- is against objects that closing the
+    file invalidates. Measured on the unfixed code, four reader threads
+    against one ``pickle.dumps`` and a 1 us switch interval failed on the
+    first pickle with ``RuntimeError: Unable to synchronously get dataspace
+    (identifier is not of specified type)``. Holding the window open with an
+    event is what turns that into a spec; the real race is what it stands for,
+    and the spec must not depend on how the real one is scheduled.
+
+    Armed explicitly rather than on first use, because the operation that sets
+    the fixture up reaches the handle too.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.reached = threading.Event()
+        self.resume = threading.Event()
+        self.armed = False
+        super().__init__(*args, **kwargs)
+
+    @property
+    def file(self):
+        handle = super().file
+        if self.armed:
+            self.armed = False
+            self.reached.set()
+            self.resume.wait(WAIT_SECONDS)
+        return handle
+
+
+def _park_then_pickle(backend, work):
+    """Run ``work`` until it has a handle, pickle the backend, let it finish.
+
+    Returns what ``work`` returned, or re-raises what it raised, which is the
+    whole of what the two specs assert on. The release is given
+    ``RELEASE_SECONDS`` to complete: unexcluded it takes none of that and the
+    handle is gone before ``work`` resumes, which is the arrangement that used
+    to fail; excluded it is still waiting when the bound runs out, and waiting
+    is the fix.
+    """
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = work()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below, in the test
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run)
+    released = threading.Event()
+
+    def release():
+        pickle.dumps(backend)
+        released.set()
+
+    pickler = threading.Thread(target=release)
+    try:
+        backend.armed = True
+        worker.start()
+        assert backend.reached.wait(WAIT_SECONDS), (
+            "the operation never reached the handle"
+        )
+        pickler.start()
+        released.wait(RELEASE_SECONDS)
+    finally:
+        backend.resume.set()
+        worker.join(WAIT_SECONDS)
+        pickler.join(WAIT_SECONDS)
+    assert not worker.is_alive() and not pickler.is_alive()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+#: Every operation that reads through the HDF5 handle, with the answer it owes
+#: for a store holding ``{"k": "v"}``. One row per operation rather than one
+#: spec for the interesting one: they all reach the handle the same way and all
+#: go on using what it gave them, so a lock on some of them is not a fix, and a
+#: table is what makes the next one that is added fail here rather than pass by
+#: not being thought of. ``del_item`` is asked what it did instead of what it
+#: returned, since it returns nothing either way.
+HANDLE_READS = {
+    "count": (lambda b: b.count(), 1),
+    "del_item": (lambda b: (b.del_item("k"), b.has("k"))[1], False),
+    "deserialize": (lambda b: b.deserialize("k"), "v"),
+    "has": (lambda b: b.has("k"), True),
+    "keys": (lambda b: b.keys(), ["k"]),
+}
+
+
+@_hdf5_only
+@pytest.mark.parametrize("operation", sorted(HANDLE_READS))
+def test_pickling_does_not_take_the_handle_from_a_read_in_flight(
+    storage_dir, operation
+):
+    """An operation part-way through the handle must finish, pickle or no pickle.
+
+    ``__getstate__`` lets go of the HDF5 handle, and it runs on whichever
+    thread called ``pickle`` -- not under :class:`Store`'s lock, and not
+    coverable by it: measured, ``Store.__getstate__`` has returned before the
+    backend's is entered, so a lock held there spans the state copy and
+    nothing else. The handle therefore needs a lock of its own, and this is
+    what it is for.
+
+    Asserted on the answer rather than on the handle, because the handle is
+    the mechanism and the answer is the contract: a worker being handed the
+    store is not a reason for a reader in this process to see a closed file.
+    """
+    call, expected = HANDLE_READS[operation]
+    backend = _PausingHdf5Backend(str(storage_dir / "store.h5"))
+    try:
+        backend.serialize("k", "v")
+        assert _park_then_pickle(backend, lambda: call(backend)) == expected
+    finally:
+        backend.resume.set()
+        release_store(backend)
+
+
+@_hdf5_only
+def test_pickling_does_not_take_the_handle_from_a_write_in_flight(storage_dir):
+    """The same, for the half of ``serialize`` that replaces an existing key.
+
+    Overwriting is the case that shows it. ``serialize`` deletes the old
+    dataset before creating the new one, and h5py answers ``False`` to ``in``
+    on a file that has been closed rather than refusing -- so a release
+    landing between those two steps turned a replacement into a create over a
+    name that is still there, and the write failed outright instead of losing
+    the race quietly.
+    """
+    backend = _PausingHdf5Backend(str(storage_dir / "store.h5"))
+    try:
+        backend.serialize("k", "first")
+        _park_then_pickle(backend, lambda: backend.serialize("k", "second"))
+        assert backend.deserialize("k") == "second"
+    finally:
+        backend.resume.set()
         release_store(backend)
 
 
