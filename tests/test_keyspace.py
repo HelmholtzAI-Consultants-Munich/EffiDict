@@ -12,7 +12,9 @@ re-derives it on every run so it cannot go stale.
 
 from __future__ import annotations
 
+import json
 import os
+import pickle
 import shutil
 import unicodedata
 
@@ -20,6 +22,7 @@ import pytest
 
 from effidict import EffiDict, Hdf5Backend, JSONBackend, PickleBackend, SqliteBackend
 
+from .conftest import release_store
 from .helpers import SIDECAR_SUFFIXES
 
 #: Keys that exercise the boundary between "key as data" and "key as location".
@@ -677,3 +680,149 @@ def test_keys_differing_only_by_case_or_normalization_stay_distinct(
         f"writing {second!r} overwrote {first!r}"
     )
     assert probe_backend.deserialize(second) == "second-value"
+
+
+#: Where each file-per-key backend keeps the entry for a key. Spelled out
+#: rather than read back from the backend, so a spec that plants something at
+#: an entry's name plants it where the backend will really look rather than
+#: wherever the backend currently says it looks.
+ENTRY_NAME = {
+    PickleBackend: "{key}",
+    JSONBackend: "{key}.json",
+}
+
+#: How to write a value the backend's own codec can read, used to fill the file
+#: *outside* the store. Readable on purpose: filled with arbitrary bytes, a
+#: backend that followed the link would fail to decode and the read spec would
+#: pass for the wrong reason, hiding that it had opened a file it has no
+#: business opening.
+WRITE_READABLE = {
+    PickleBackend: lambda path, value: path.write_bytes(pickle.dumps(value)),
+    JSONBackend: lambda path, value: path.write_text(json.dumps(value)),
+}
+
+OUTSIDE_VALUE = "outside the store"
+
+#: The two backends with an entry per key. HDF5 keeps its datasets inside one
+#: file and SQLite keeps its keys in a column, so neither has a name in a
+#: directory for anything to be planted at.
+over_path_per_key = pytest.mark.parametrize(
+    "backend_cls",
+    [
+        pytest.param(cls, id=cls.__name__)
+        for cls in sorted(PATH_PER_KEY_BACKENDS, key=lambda c: c.__name__)
+    ],
+)
+
+needs_symlinks = pytest.mark.skipif(
+    os.name != "posix", reason="symlinks need privilege on Windows"
+)
+
+
+@pytest.fixture
+def planted_symlink(request, backend_cls, storage_dir):
+    """A store whose entry for ``"k"`` is a symlink to a file outside it.
+
+    Planted, not written by the backend, which is the whole point: an entry's
+    name can be taken by something the store never created, and what the store
+    then does about it is what the specs below are for. A store directory is
+    an ordinary directory on an ordinary filesystem, shared with whatever else
+    the user or another process puts there.
+
+    The target sits beside the store rather than deep outside it, because
+    ``storage_dir`` is where the leak detector can see it and because one
+    directory up is already outside: containment is not a matter of distance.
+    """
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+
+    backend = backend_cls(str(storage_dir / "store"))
+    link = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    link.symlink_to(outsider)
+    try:
+        yield backend, link, outsider
+    finally:
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
+
+
+@needs_symlinks
+@over_path_per_key
+def test_a_planted_symlink_is_not_an_entry(planted_symlink):
+    """``keys``, ``count`` and ``has`` must all deny it, and agree while they do.
+
+    One spec for the three because they are one question asked three ways, and
+    the answers used to depend on which way you asked. Measured before the
+    fix: ``keys()`` listed the link and ``has`` said ``True`` -- agreeing, and
+    both wrong. Measured on a planted *directory*, which no symlink is needed
+    to see: ``keys()`` listed it, ``count()`` counted it and ``has`` denied
+    it, so the disagreement was already there in the backend before any link
+    was involved.
+    """
+    backend, _link, _outsider = planted_symlink
+
+    assert backend.keys() == [], (
+        f"a planted symlink was listed as a key: {backend.keys()!r}"
+    )
+    assert backend.count() == 0, "a planted symlink was counted as an entry"
+    assert backend.has("k") is False, "a planted symlink was reported present"
+
+
+@needs_symlinks
+@over_path_per_key
+def test_a_planted_symlink_is_not_read_through(planted_symlink):
+    """Reading the key must not return the contents of the file outside.
+
+    Measured before the fix, on both backends: ``deserialize("k")`` returned
+    ``'outside the store'`` -- the whole of a file a directory above the
+    store, handed back as the value of a key.
+    """
+    backend, _link, _outsider = planted_symlink
+
+    with pytest.raises(KeyError):
+        backend.deserialize("k")
+
+
+@needs_symlinks
+@over_path_per_key
+def test_a_planted_symlink_is_not_written_through(planted_symlink):
+    """Writing the key must not overwrite the file outside the store.
+
+    The destructive half, and measured before the fix on both backends: the
+    neighbour's file came back holding the value written to ``d["k"]``.
+
+    Refusing is the answer rather than unlinking the link and writing a real
+    entry in its place: the store did not put that name there and removing
+    somebody else's file to make room is a worse answer than saying the name
+    is taken.
+    """
+    backend, link, outsider = planted_symlink
+    before = outsider.read_bytes()
+
+    with pytest.raises(OSError):
+        backend.serialize("k", "written by the store")
+
+    assert outsider.read_bytes() == before, (
+        "writing a key overwrote a file outside the store"
+    )
+    assert link.is_symlink(), "the write replaced the planted link"
+
+
+@needs_symlinks
+@over_path_per_key
+def test_a_planted_symlink_is_not_removed_through(planted_symlink):
+    """Deleting the key must leave both the link and what it points at.
+
+    Contained even before the fix -- ``os.remove`` takes the link rather than
+    its target -- so this is the key-agreement rule rather than a containment
+    one: ``has`` reports no such key, and ``del_item`` acts on the key ``has``
+    reports. Removing the link would be the store tidying away something it
+    never created.
+    """
+    backend, link, outsider = planted_symlink
+
+    backend.del_item("k")
+
+    assert link.is_symlink(), "del_item removed a link the store did not create"
+    assert outsider.exists(), "del_item removed the link's target"

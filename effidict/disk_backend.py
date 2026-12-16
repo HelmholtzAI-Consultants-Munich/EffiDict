@@ -37,11 +37,7 @@ def _exists(path) -> bool:
     link read as an empty path while every call that tries to use it fails
     with the path already taken.
     """
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return True
+    return _lstat(path) is not None
 
 
 def _is_directory(path) -> bool:
@@ -191,9 +187,93 @@ def _is_regular_file(path) -> bool:
     """Whether ``path`` is a plain file -- the only thing a single-file store
     can be. A directory, a dangling symlink, a fifo or a socket occupies the
     path without being a store that was ever written there.
+
+    Follows a symlink, deliberately, and is asked only about a **store** path:
+    a link to a real HDF5 file names that file, and opening it is what the
+    caller asked for. The per-key question is :func:`_is_own_entry`, which
+    does not follow, because there the answer has to be about the entry rather
+    than about whatever it points at.
     """
     info = _stat(path)
     return info is not None and stat.S_ISREG(info.st_mode)
+
+
+def _is_own_entry(path) -> bool:
+    """Whether ``path`` is an entry a file-per-key store wrote for itself.
+
+    A plain file at that exact path. Not a directory, not a fifo, and -- the
+    one that is easy to miss -- not a symlink, whatever it points at. The
+    store's entries are files it created inside its own directory; anything
+    else wearing an entry's name arrived from outside and is not this store's
+    to read, to overwrite or to remove.
+
+    Measured before this existed: a symlink planted in a Pickle or JSON store
+    and pointing at a file a directory above it was reported present by
+    ``has``, read through by ``deserialize`` -- which returned the outside
+    file's contents as the key's value -- and **overwritten by**
+    ``serialize``. The tests' own containment oracle already said so:
+    ``_is_inside`` requires a path to be within the store both lexically and
+    after resolution, "Lexical alone would skip a symlink *inside* the store
+    that points out of it".
+
+    ``lstat``, which is the whole difference from :func:`_is_regular_file`:
+    ``stat`` follows the link and answers about the target, so a link to any
+    regular file anywhere read as an entry of this store.
+
+    One rule for every per-key operation, which is what was missing. ``keys``
+    and ``count`` took every member of the directory, ``has`` took anything
+    ``stat`` called a regular file, and ``deserialize``, ``serialize`` and
+    ``del_item`` opened or removed the path without asking at all -- so what
+    counted as an entry depended on which call you made. A planted
+    *directory* already showed it: ``keys()`` listed it while ``has`` denied
+    it, measured, before any symlink was involved.
+    """
+    info = _lstat(path)
+    return info is not None and stat.S_ISREG(info.st_mode)
+
+
+#: ``O_NOFOLLOW`` where the platform has it. Windows does not, and there
+#: :func:`_is_own_entry` is the whole of the guard -- a check before the open
+#: rather than a condition of it. Said rather than hidden: what these backends
+#: enforce is which entries they will treat as their own, not a boundary
+#: against another process writing into the store's directory as they work.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+#: The flags behind each mode :func:`_open_own_entry` is asked for. A table
+#: rather than a parsed mode string: these two backends want four spellings of
+#: two intentions, and anything else is a caller error worth raising on.
+_ENTRY_FLAGS = {
+    "r": os.O_RDONLY,
+    "rb": os.O_RDONLY,
+    "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+    "wb": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+}
+
+
+def _open_own_entry(path, mode):
+    """``open``, refusing to follow a symlink standing in for the entry.
+
+    ``O_NOFOLLOW`` applies to the final component, which is the only one in
+    question: everything above it is the store's own directory, named by
+    whoever built the store. Making it a condition of the open rather than a
+    check before it is what closes the gap between the two -- the check in
+    :func:`_is_own_entry` answers about the moment it ran, and the open is a
+    separate syscall.
+
+    A link is reported as the name being taken by something the store did not
+    write, rather than as ``ELOOP`` -- which reads as a link that could not be
+    resolved, and this one resolves perfectly well. The read side turns that
+    back into ``KeyError``, since from a caller's side there is no entry
+    there; the write side lets it through, because refusing is the whole point
+    and silently unlinking someone else's file to make room would be a worse
+    answer than saying so.
+    """
+    try:
+        return os.fdopen(os.open(path, _ENTRY_FLAGS[mode] | _O_NOFOLLOW, 0o666), mode)
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        raise FileExistsError(_obstructed_entry_at(path)) from exc
 
 
 def _stat(path):
@@ -206,10 +286,25 @@ def _stat(path):
         return None
 
 
+def _lstat(path):
+    """:func:`_stat` for the path itself, without following a final symlink."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
 def _obstructed_at(path) -> str:
     return (
         f"{path!r} exists but is not a store; move it aside or choose "
         f"another path"
+    )
+
+
+def _obstructed_entry_at(path) -> str:
+    return (
+        f"{path!r} is not an entry of this store: the name is taken by "
+        f"something the store did not write"
     )
 
 
@@ -990,7 +1085,7 @@ class SqliteBackend(DiskBackend):
                 # goes, which leaves the store half destroyed by a file that
                 # was never part of it. The same rule the containment oracle
                 # applies to the same three names.
-                if not _is_regular_file(sidecar) or os.path.islink(sidecar):
+                if not _is_own_entry(sidecar):
                     continue
                 try:
                     os.remove(sidecar)
@@ -1005,8 +1100,17 @@ class PickleBackend(DiskBackend):
         self._open_directory(mode)
 
     def serialize(self, key, value):
+        """Write the key's entry, never through a symlink wearing its name.
+
+        Still ``os.path.join`` rather than :meth:`_entry_path`: the write side
+        is deliberately not routed through there, for the reason that method
+        gives. ``_open_own_entry`` is a different rule and belongs on both
+        sides -- it is about what is *at* the path, not about what the key is
+        allowed to name, and issue 7.1 refusing ``"../escaped"`` would not
+        have stopped a link called ``"k"``.
+        """
         self._refuse_write()
-        with open(os.path.join(self.storage_path, key), "wb") as f:
+        with _open_own_entry(os.path.join(self.storage_path, key), "wb") as f:
             pickle.dump(value, f)
 
     def _entry_path(self, key):
@@ -1037,16 +1141,23 @@ class PickleBackend(DiskBackend):
         if path is None:
             raise KeyError(key)
         try:
-            with open(path, "rb") as f:
+            with _open_own_entry(path, "rb") as f:
                 return pickle.load(f)
-        except FileNotFoundError:
+        except (FileNotFoundError, FileExistsError):
+            # Nothing there, or something there that is not this store's
+            # entry. Both are the same answer to a caller asking for a key,
+            # and both are what ``has`` reports about it.
             self._refuse_if_the_store_is_gone()
             raise KeyError(key)
 
     def del_item(self, key):
         self._refuse_write()
         path = self._entry_path(key)
-        if path is None:
+        if path is None or not _is_own_entry(path):
+            # Not this store's to remove. ``os.remove`` would take the link
+            # itself rather than its target, so this is not a containment
+            # hole -- it is the same rule as everywhere else: ``del_item``
+            # acts on the key ``has`` reports.
             return
         try:
             os.remove(path)
@@ -1054,19 +1165,20 @@ class PickleBackend(DiskBackend):
             pass
 
     def keys(self):
-        return os.listdir(self.storage_path)
+        with os.scandir(self.storage_path) as entries:
+            return [e.name for e in entries if e.is_file(follow_symlinks=False)]
 
     def has(self, key) -> bool:
         """Whether this key's file is there -- one ``stat``, not a listing.
 
-        The miss is checked, not the hit: ``_is_regular_file`` answers
+        The miss is checked, not the hit: :func:`_is_own_entry` answers
         ``False`` for a key of a store that is no longer there, which is the
         shape of HDF5's ``in`` from issue 2.2's fifth finding. Refusing from
         inside the probe lets ``_absent_if_unnameable`` decide as it does
         everywhere else.
         """
         def probe():
-            present = _is_regular_file(os.path.join(self.storage_path, key))
+            present = _is_own_entry(os.path.join(self.storage_path, key))
             if not present:
                 self._refuse_if_the_store_is_gone()
             return present
@@ -1076,9 +1188,15 @@ class PickleBackend(DiskBackend):
         )
 
     def count(self) -> int:
-        """``scandir``, not ``len(listdir())``: the entries are not collected."""
+        """``scandir``, not ``len(listdir())``: the entries are not collected.
+
+        Counts what :meth:`keys` lists, by the same test, so a planted
+        directory or symlink is not an entry here either. ``DirEntry`` answers
+        it from what the directory read already returned on the platforms that
+        carry a type there, so the rule costs nothing per entry.
+        """
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for _ in entries)
+            return sum(1 for e in entries if e.is_file(follow_symlinks=False))
 
     def destroy(self):
         self._refuse_destroy()
@@ -1424,8 +1542,9 @@ class JSONBackend(DiskBackend):
         return self._file_path(key)
 
     def serialize(self, key, value):
+        """The same no-follow write as Pickle's, for the same reason."""
         self._refuse_write()
-        with open(self._file_path(key), "w") as f:
+        with _open_own_entry(self._file_path(key), "w") as f:
             json.dump(value, f)
 
     def deserialize(self, key):
@@ -1433,16 +1552,20 @@ class JSONBackend(DiskBackend):
         if path is None:
             raise KeyError(key)
         try:
-            with open(path, "r") as f:
+            with _open_own_entry(path, "r") as f:
                 return json.load(f)
-        except FileNotFoundError:
+        except (FileNotFoundError, FileExistsError):
+            # Nothing there, or something there that is not this store's
+            # entry. Both are the same answer to a caller asking for a key,
+            # and both are what ``has`` reports about it.
             self._refuse_if_the_store_is_gone()
             raise KeyError(key)
 
     def del_item(self, key):
         self._refuse_write()
         path = self._entry_path(key)
-        if path is None:
+        if path is None or not _is_own_entry(path):
+            # Not this store's to remove; see Pickle's.
             return
         try:
             os.remove(path)
@@ -1450,12 +1573,17 @@ class JSONBackend(DiskBackend):
             pass
 
     def keys(self):
-        return [os.path.splitext(f)[0] for f in os.listdir(self.storage_path)]
+        with os.scandir(self.storage_path) as entries:
+            return [
+                os.path.splitext(e.name)[0]
+                for e in entries
+                if e.is_file(follow_symlinks=False)
+            ]
 
     def has(self, key) -> bool:
         """The same miss-side check as Pickle's, for the same reason."""
         def probe():
-            present = _is_regular_file(self._file_path(key))
+            present = _is_own_entry(self._file_path(key))
             if not present:
                 self._refuse_if_the_store_is_gone()
             return present
@@ -1465,9 +1593,10 @@ class JSONBackend(DiskBackend):
         )
 
     def count(self) -> int:
+        """Counts what :meth:`keys` lists, by the same test. See Pickle's."""
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for _ in entries)
-    
+            return sum(1 for e in entries if e.is_file(follow_symlinks=False))
+
     def destroy(self):
         self._refuse_destroy()
         shutil.rmtree(self.storage_path)

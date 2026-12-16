@@ -723,3 +723,41 @@ def test_open_or_create_creates_then_reopens_without_truncating(
         assert reopened.deserialize("added") == "second"
     finally:
         release_store(reopened)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="symlinks need privilege on Windows"
+)
+def test_create_through_a_symlink_sees_the_store_it_points_at(
+    backend_cls, storage_dir
+):
+    """``create`` must refuse an aliased store *as a store*, not as an obstruction.
+
+    ``test_a_symlink_to_a_store_opens_that_store`` already pins the open side.
+    This is the refusal side, which that one cannot reach: the predicate
+    deciding what an occupied path holds runs only once the open has already
+    failed, so a link that works never reaches it.
+
+    Pinned because nothing did. The per-key symlink fix put a no-follow
+    predicate beside the following one, a line apart and one word different;
+    measured, swapping them here changed no spec in the suite. What it changes
+    is what the caller is told -- that the path is occupied by something that
+    is not a store, about a store the next call can open and read.
+    """
+    real = storage_dir / "real"
+    alias = storage_dir / "alias"
+
+    created = backend_cls.create(str(real))
+    created.serialize("k", "v")
+    created.close()
+    alias.symlink_to(real)
+
+    try:
+        with pytest.raises(FileExistsError) as refused:
+            backend_cls.create(str(alias))
+        assert "a store already exists" in str(refused.value), (
+            f"create() through a link did not see the store: {refused.value}"
+        )
+    finally:
+        alias.unlink()
+        release_store(created)

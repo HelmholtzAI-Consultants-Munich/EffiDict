@@ -104,7 +104,14 @@ Notes:
 - HDF5 backend requires `h5py` and is best suited for numeric arrays; basic Python types are also supported.
 - The `storage_path` you provide is the storage location, used exactly as given. Two
   backends built on the same path address the same store; use `temporary()` for a scratch
-  store at a path nothing else will be handed.
+  store at a path nothing else will be handed. A link to a store is that store, on every
+  backend.
+- Pickle and JSON keep one file per key, and **an entry is a plain file the store wrote
+  itself**. Anything else sharing that directory — a symlink, a subdirectory — is not an
+  entry: it is not listed by `keys()`, not counted, not read, not removed, and writing a
+  key whose name is already taken by one raises rather than following it. The store does
+  not reach outside its own directory, and it does not tidy away what it did not put
+  there.
 
 ## Cleanup and lifecycle
 
