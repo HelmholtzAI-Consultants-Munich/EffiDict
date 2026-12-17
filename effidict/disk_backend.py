@@ -491,7 +491,23 @@ class DiskBackend(ABC):
         store, and refuses every write. It exists for the store a worker
         process receives, and :meth:`__getstate__` is the only thing that
         selects it.
+
+        Anything outside :attr:`_MODES` is refused here, which is the one
+        place all four backends pass through. Three of them used to read an
+        unknown mode as ``"a"`` -- measured, ``PickleBackend``, ``JSONBackend``
+        and ``SqliteBackend`` each built a store and wrote to it for ``"ro"``,
+        ``"rw"``, ``"r "``, ``""`` and ``"garbage"`` alike, so a caller who
+        misspelled read-only was handed a writable store that created the path
+        as well. ``_refuse_write`` asks for ``"r"`` exactly, and a mode that is
+        nearly ``"r"`` is not ``"r"``. HDF5 refused most of those already, but
+        by h5py's vocabulary rather than this one -- it took ``"x"``, which
+        means nothing here -- so the four did not even agree on what a mode is.
         """
+        if mode not in self._MODES:
+            raise ValueError(
+                f"{mode!r} is not a storage mode: use 'w-' to create, 'r+' to "
+                f"open, 'a' for either, or 'r' to open read-only"
+            )
         self.storage_path = storage_path
         self.mode = mode
 
@@ -499,6 +515,24 @@ class DiskBackend(ABC):
     #: concurrency model has one writing process and read-only workers, and
     #: nothing has asked to vary it.
     _REOPEN_MODE = "r"
+
+    #: The mode :meth:`temporary` builds with, named rather than spelled in
+    #: place so that the one list of modes says who each of them is for.
+    #:
+    #: Not one of the four, and not a mode to reach for: what it means is "the
+    #: path is there and holds no store", which is true of what ``tempfile``
+    #: just made and of almost nothing else. ``"w-"`` would refuse the path as
+    #: occupied and ``"a"`` would hand HDF5 an empty file to read as a store,
+    #: which it will not. It is in :attr:`_MODES` because the check is one
+    #: list: a second list of modes that are allowed but undocumented is how
+    #: the two drift apart.
+    _TEMPORARY_MODE = "w"
+
+    #: Every mode a backend will accept. The create/open distinction is the
+    #: whole of what a mode carries, so a mode that is not one of these does
+    #: not carry it, and guessing which was meant is how ``"ro"`` became a
+    #: writable store.
+    _MODES = ("w-", "r+", "r", "a", _TEMPORARY_MODE)
 
     #: Whether ``close()`` has been called on this instance. A class attribute
     #: so every instance has one without ``__init__`` remembering to set it,
@@ -660,6 +694,11 @@ class DiskBackend(ABC):
         a check followed by an unconditional ``makedirs`` produces exactly the
         empty store ``open`` exists to refuse, and reports it as a successful
         reopen.
+
+        The last branch is ``"a"`` and :attr:`_TEMPORARY_MODE`, and only those
+        two, because :meth:`__init__` has already refused everything else. It
+        used to be reached by any string at all, which is how ``"ro"`` made a
+        store and wrote to it.
         """
         if mode == "w-":
             try:
@@ -843,7 +882,7 @@ class DiskBackend(ABC):
             discard = os.remove
 
         try:
-            return cls(temporary_path, mode="w")
+            return cls(temporary_path, mode=cls._TEMPORARY_MODE)
         except BaseException:
             # ``tempfile`` has already made the path, and a constructor that
             # raised leaves no object through which to reach it -- an

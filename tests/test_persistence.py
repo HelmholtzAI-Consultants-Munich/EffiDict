@@ -761,3 +761,47 @@ def test_create_through_a_symlink_sees_the_store_it_points_at(
     finally:
         alias.unlink()
         release_store(created)
+
+
+#: Strings that are not modes. Each is a plausible way of getting one wrong
+#: rather than a random sample: ``"ro"`` and ``"rw"`` are how SQLite's URI
+#: spells access, ``"x"`` is h5py's name for ``"w-"`` and used to be accepted
+#: by that one backend alone, ``"r "`` is one keystroke from read-only, ``"R"``
+#: is the wrong case, and ``""`` is what an unset variable looks like.
+NOT_MODES = ("ro", "rw", "x", "r ", "R", "")
+
+
+@pytest.mark.parametrize("mode", NOT_MODES, ids=repr)
+def test_an_unrecognised_mode_is_refused(backend_cls, storage_dir, mode):
+    """A mode that is not a mode must be refused, not guessed at.
+
+    The mode is the whole of the create/open distinction, so a string that is
+    not one of them carries none of it -- and three of the four backends read
+    anything they did not recognise as ``"a"``. Measured: ``PickleBackend``,
+    ``JSONBackend`` and ``SqliteBackend`` each built a store at the path and
+    wrote to it for every string in the table above. ``"ro"`` is the one that
+    shows why it matters: a caller asking for read-only got a writable store,
+    because ``_refuse_write`` asks for ``"r"`` exactly and a mode that is
+    nearly ``"r"`` is not ``"r"``.
+
+    The second assertion is the one with teeth. Refusing while having already
+    made the storage would leave the path occupied by an empty store, which is
+    the same failure ``open`` on a missing path used to produce -- so the
+    refusal has to come before anything is created.
+
+    Parametrized over all four backends deliberately. HDF5 refused most of
+    these before, but by h5py's vocabulary rather than this library's: it took
+    ``"x"``, which means nothing here, so the four did not agree on what a
+    mode is.
+    """
+    path = storage_dir / "store"
+
+    with pytest.raises(ValueError) as refused:
+        backend_cls(str(path), mode=mode)
+
+    assert repr(mode) in str(refused.value), (
+        f"the refusal does not say what was passed: {refused.value}"
+    )
+    assert not os.path.lexists(path), (
+        "an unrecognised mode was refused, but the storage was made anyway"
+    )
