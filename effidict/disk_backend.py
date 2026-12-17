@@ -229,51 +229,153 @@ def _is_own_entry(path) -> bool:
     it, measured, before any symlink was involved.
     """
     info = _lstat(path)
-    return info is not None and stat.S_ISREG(info.st_mode)
+    return info is not None and _is_sole_name(info)
 
 
-#: ``O_NOFOLLOW`` where the platform has it. Windows does not, and there
-#: :func:`_is_own_entry` is the whole of the guard -- a check before the open
-#: rather than a condition of it. Said rather than hidden: what these backends
-#: enforce is which entries they will treat as their own, not a boundary
-#: against another process writing into the store's directory as they work.
+def _is_sole_name(info) -> bool:
+    """Whether ``info`` describes a plain file its path is the only name for.
+
+    ``S_ISREG`` on an ``lstat`` rules out a directory, a fifo and a symlink.
+    ``st_nlink == 1`` rules out the one that wears no disguise at all: a
+    **hard link** to a file outside the store is an ordinary regular inode,
+    and no amount of not-following tells it from an entry. Measured before
+    this check existed, on both file-per-key backends -- a hard link planted
+    at a key's name was listed by ``keys``, reported present by ``has``, read
+    by ``deserialize``, and **truncated and rewritten by** ``serialize``, with
+    the file outside the store left holding the value that was assigned.
+
+    An entry this store wrote has exactly one name, so one is what is asked
+    for. The converse -- somebody hard-linking *to* a real entry from outside
+    -- makes the store refuse an entry that is genuinely its own, and that is
+    the right way round: nothing in the inode says which side made the link,
+    and whoever holds the other name can write through it whatever this store
+    decides.
+
+    Taken from a stat already in hand rather than from a path, so the open
+    path can ask it of a descriptor: see :func:`_open_own_entry`.
+    """
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _is_own_dir_entry(entry) -> bool:
+    """:func:`_is_own_entry` asked of a ``DirEntry`` from a listing.
+
+    The same two facts from the entry's own ``lstat``, so ``keys`` and
+    ``count`` report what ``has`` reports. That costs an ``lstat`` per entry,
+    where the symlink half alone could have come from the directory read:
+    ``st_nlink`` is not a thing a directory entry carries, and a listing that
+    answered a different question from the probe is what issue 2.2 was about.
+
+    A vanished entry is not one. ``scandir`` lists a name and the stat follows
+    it, and anything can happen in between -- including this store's own
+    ``del_item`` on another thread.
+    """
+    try:
+        return _is_sole_name(entry.stat(follow_symlinks=False))
+    except OSError:
+        return False
+
+
+#: ``O_NOFOLLOW`` where the platform has it, and nothing where it does not.
+#: It is no longer what makes the open safe, and the previous version of this
+#: note claiming :func:`_is_own_entry` was "the whole of the guard" on Windows
+#: was simply wrong: :func:`_open_own_entry` never called it, so with the flag
+#: at zero a planted symlink was still read and still truncated -- measured,
+#: with the flag forced to zero, on both backends. It calls it now, before the
+#: open, which is what holds with or without the flag.
+#:
+#: Kept all the same, and measured to change no answer any spec can see: it is
+#: the one thing here that stops the open from touching the target at all,
+#: where the checks either side of it can only decide what to do once it has.
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
-#: The flags behind each mode :func:`_open_own_entry` is asked for. A table
-#: rather than a parsed mode string: these two backends want four spellings of
-#: two intentions, and anything else is a caller error worth raising on.
+#: The access each mode :func:`_open_own_entry` is asked for, and nothing
+#: else: ``O_CREAT``, ``O_EXCL`` and ``O_TRUNC`` are decided there, because
+#: when they are applied is the whole of the ordering that makes the check
+#: worth anything.
 _ENTRY_FLAGS = {
     "r": os.O_RDONLY,
     "rb": os.O_RDONLY,
-    "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-    "wb": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+    "w": os.O_WRONLY,
+    "wb": os.O_WRONLY,
 }
+
+_WRITE_MODES = ("w", "wb")
 
 
 def _open_own_entry(path, mode):
-    """``open``, refusing to follow a symlink standing in for the entry.
+    """``open``, for a file the store wrote itself and nothing else.
 
-    ``O_NOFOLLOW`` applies to the final component, which is the only one in
-    question: everything above it is the store's own directory, named by
-    whoever built the store. Making it a condition of the open rather than a
-    check before it is what closes the gap between the two -- the check in
-    :func:`_is_own_entry` answers about the moment it ran, and the open is a
-    separate syscall.
+    Three things can be at an entry's name without being the entry: a
+    symlink, a hard link to a file elsewhere, and anything that is not a plain
+    file. Two of the three reach outside the store, and the one flag that is
+    usually reached for covers only the first of them.
 
-    A link is reported as the name being taken by something the store did not
-    write, rather than as ``ELOOP`` -- which reads as a link that could not be
-    resolved, and this one resolves perfectly well. The read side turns that
-    back into ``KeyError``, since from a caller's side there is no entry
-    there; the write side lets it through, because refusing is the whole point
-    and silently unlinking someone else's file to make room would be a worse
-    answer than saying so.
+    The rule is asked twice, of two different things. ``lstat`` vets the path
+    before the open, which is what answers a link that is simply *there* --
+    the planted case, and the one the specs are written against. ``fstat`` on
+    the descriptor asks it again of the file the open actually returned, which
+    is the only one of the two that cannot be fooled by the name changing
+    under it: vetting a path and opening it are two syscalls, and a hard link
+    put there in between passes the first and is caught by the second.
+
+    Creating is kept apart from replacing. ``O_EXCL`` is what establishes that
+    a new entry is this store's -- it succeeds only if the name was free, so
+    there is nothing to verify. A replace opens **without** ``O_TRUNC`` and
+    truncates after the check has passed; truncating as part of the open would
+    have emptied the outside file this is meant to refuse before anything
+    looked at it.
+
+    What is deliberately *not* compared is the inode the open landed on
+    against the one ``lstat`` saw. It would close one more case -- a symlink
+    swapped in during the window, on a platform with no ``O_NOFOLLOW`` -- at
+    the price of refusing an entry some other writer replaced atomically in
+    the same window, which is an ordinary thing to do to a file and not an
+    escape at all. The narrower check is the one kept, and the residual is
+    said rather than hidden.
+
+    Refusal is reported as the name being taken by something the store did not
+    write. The read side turns that into ``KeyError``, since from a caller's
+    side there is no entry there; the write side lets it through, because
+    refusing is the point and unlinking someone else's file to make room would
+    be a worse answer than saying so.
+
+    One race is left and is not worth code: an entry deleted between a create
+    that found the name taken and the ``lstat`` that follows gives the caller
+    ``FileNotFoundError`` from a write. Nothing escapes through it.
     """
+    flags = _ENTRY_FLAGS[mode] | _O_NOFOLLOW
+    writing = mode in _WRITE_MODES
+    if writing:
+        try:
+            return os.fdopen(
+                os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666), mode
+            )
+        except FileExistsError:
+            pass
+
+    expected = _lstat(path)
+    if expected is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    if not _is_sole_name(expected):
+        raise FileExistsError(_obstructed_entry_at(path))
+
     try:
-        return os.fdopen(os.open(path, _ENTRY_FLAGS[mode] | _O_NOFOLLOW, 0o666), mode)
+        fd = os.open(path, flags)
     except OSError as exc:
         if exc.errno != errno.ELOOP:
             raise
         raise FileExistsError(_obstructed_entry_at(path)) from exc
+
+    try:
+        if not _is_sole_name(os.fstat(fd)):
+            raise FileExistsError(_obstructed_entry_at(path))
+        if writing:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, mode)
 
 
 def _stat(path):
@@ -1166,7 +1268,7 @@ class PickleBackend(DiskBackend):
 
     def keys(self):
         with os.scandir(self.storage_path) as entries:
-            return [e.name for e in entries if e.is_file(follow_symlinks=False)]
+            return [e.name for e in entries if _is_own_dir_entry(e)]
 
     def has(self, key) -> bool:
         """Whether this key's file is there -- one ``stat``, not a listing.
@@ -1191,12 +1293,11 @@ class PickleBackend(DiskBackend):
         """``scandir``, not ``len(listdir())``: the entries are not collected.
 
         Counts what :meth:`keys` lists, by the same test, so a planted
-        directory or symlink is not an entry here either. ``DirEntry`` answers
-        it from what the directory read already returned on the platforms that
-        carry a type there, so the rule costs nothing per entry.
+        directory, symlink or hard link is not an entry here either.
+        :func:`_is_own_dir_entry` says what that costs.
         """
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for e in entries if e.is_file(follow_symlinks=False))
+            return sum(1 for e in entries if _is_own_dir_entry(e))
 
     def destroy(self):
         self._refuse_destroy()
@@ -1577,7 +1678,7 @@ class JSONBackend(DiskBackend):
             return [
                 os.path.splitext(e.name)[0]
                 for e in entries
-                if e.is_file(follow_symlinks=False)
+                if _is_own_dir_entry(e)
             ]
 
     def has(self, key) -> bool:
@@ -1595,7 +1696,7 @@ class JSONBackend(DiskBackend):
     def count(self) -> int:
         """Counts what :meth:`keys` lists, by the same test. See Pickle's."""
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for e in entries if e.is_file(follow_symlinks=False))
+            return sum(1 for e in entries if _is_own_dir_entry(e))
 
     def destroy(self):
         self._refuse_destroy()

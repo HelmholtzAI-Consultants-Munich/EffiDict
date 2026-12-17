@@ -21,6 +21,7 @@ import unicodedata
 import pytest
 
 from effidict import EffiDict, Hdf5Backend, JSONBackend, PickleBackend, SqliteBackend
+from effidict import disk_backend
 
 from .conftest import release_store
 from .helpers import SIDECAR_SUFFIXES
@@ -714,14 +715,27 @@ over_path_per_key = pytest.mark.parametrize(
     ],
 )
 
-needs_symlinks = pytest.mark.skipif(
-    os.name != "posix", reason="symlinks need privilege on Windows"
+needs_links = pytest.mark.skipif(
+    os.name != "posix", reason="links need privilege on Windows"
 )
 
+#: How each kind of planted link is made, and what each one stands for.
+#:
+#: A symlink is a name that *points* at the outside file, and declining to
+#: follow it is the whole answer. A hard link is a second *name for the same
+#: inode*: there is nothing to follow, the two names are equal, and nothing in
+#: the inode says which was made first -- so ``lstat`` and ``O_NOFOLLOW``
+#: together still let it through, and the rule has to be about how many names
+#: the file has rather than about what kind of name this one is.
+PLANTED_LINKS = {
+    "hardlink": lambda link, target: os.link(target, link),
+    "symlink": lambda link, target: link.symlink_to(target),
+}
 
-@pytest.fixture
-def planted_symlink(request, backend_cls, storage_dir):
-    """A store whose entry for ``"k"`` is a symlink to a file outside it.
+
+@pytest.fixture(params=sorted(PLANTED_LINKS), ids=sorted(PLANTED_LINKS))
+def planted_link(request, backend_cls, storage_dir):
+    """A store whose entry for ``"k"`` is a link to a file outside it.
 
     Planted, not written by the backend, which is the whole point: an entry's
     name can be taken by something the store never created, and what the store
@@ -737,92 +751,201 @@ def planted_symlink(request, backend_cls, storage_dir):
     WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
 
     backend = backend_cls(str(storage_dir / "store"))
-    link = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
-    link.symlink_to(outsider)
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    PLANTED_LINKS[request.param](entry, outsider)
     try:
-        yield backend, link, outsider
+        yield backend, entry, outsider
     finally:
         release_store(backend)
         if outsider.exists():
             outsider.unlink()
 
 
-@needs_symlinks
+@needs_links
 @over_path_per_key
-def test_a_planted_symlink_is_not_an_entry(planted_symlink):
+def test_a_planted_link_is_not_an_entry(planted_link):
     """``keys``, ``count`` and ``has`` must all deny it, and agree while they do.
 
     One spec for the three because they are one question asked three ways, and
     the answers used to depend on which way you asked. Measured before the
-    fix: ``keys()`` listed the link and ``has`` said ``True`` -- agreeing, and
-    both wrong. Measured on a planted *directory*, which no symlink is needed
-    to see: ``keys()`` listed it, ``count()`` counted it and ``has`` denied
-    it, so the disagreement was already there in the backend before any link
-    was involved.
+    fix, for both kinds of link: ``keys()`` listed it and ``has`` said
+    ``True`` -- agreeing, and both wrong. Measured on a planted *directory*,
+    which needs no link at all: ``keys()`` listed it, ``count()`` counted it
+    and ``has`` denied it, so the disagreement was there before any of this.
     """
-    backend, _link, _outsider = planted_symlink
+    backend, _entry, _outsider = planted_link
 
     assert backend.keys() == [], (
-        f"a planted symlink was listed as a key: {backend.keys()!r}"
+        f"a planted link was listed as a key: {backend.keys()!r}"
     )
-    assert backend.count() == 0, "a planted symlink was counted as an entry"
-    assert backend.has("k") is False, "a planted symlink was reported present"
+    assert backend.count() == 0, "a planted link was counted as an entry"
+    assert backend.has("k") is False, "a planted link was reported present"
 
 
-@needs_symlinks
+@needs_links
 @over_path_per_key
-def test_a_planted_symlink_is_not_read_through(planted_symlink):
+def test_a_planted_link_is_not_read_through(planted_link):
     """Reading the key must not return the contents of the file outside.
 
-    Measured before the fix, on both backends: ``deserialize("k")`` returned
-    ``'outside the store'`` -- the whole of a file a directory above the
-    store, handed back as the value of a key.
+    Measured before the fix, on both backends and both kinds of link:
+    ``deserialize("k")`` returned ``'outside the store'`` -- the whole of a
+    file beside the store, handed back as the value of a key.
     """
-    backend, _link, _outsider = planted_symlink
+    backend, _entry, _outsider = planted_link
 
     with pytest.raises(KeyError):
         backend.deserialize("k")
 
 
-@needs_symlinks
+@needs_links
 @over_path_per_key
-def test_a_planted_symlink_is_not_written_through(planted_symlink):
-    """Writing the key must not overwrite the file outside the store.
+def test_a_planted_link_is_not_written_through(planted_link):
+    """Writing the key must not touch the file outside the store.
 
-    The destructive half, and measured before the fix on both backends: the
-    neighbour's file came back holding the value written to ``d["k"]``.
+    The destructive half, and measured before the fix on both backends and
+    both kinds of link: the file beside the store came back holding the value
+    that had been assigned to ``d["k"]``.
 
-    Refusing is the answer rather than unlinking the link and writing a real
-    entry in its place: the store did not put that name there and removing
-    somebody else's file to make room is a worse answer than saying the name
-    is taken.
+    Refusing is the answer rather than unlinking the planted name and writing
+    a real entry in its place: the store did not put that name there, and
+    removing somebody else's file to make room is a worse answer than saying
+    the name is taken.
     """
-    backend, link, outsider = planted_symlink
+    backend, entry, outsider = planted_link
     before = outsider.read_bytes()
 
     with pytest.raises(OSError):
         backend.serialize("k", "written by the store")
 
     assert outsider.read_bytes() == before, (
-        "writing a key overwrote a file outside the store"
+        "writing a key changed a file outside the store"
     )
-    assert link.is_symlink(), "the write replaced the planted link"
+    assert os.path.samefile(entry, outsider), (
+        "the write replaced the planted link with an entry of its own"
+    )
 
 
-@needs_symlinks
+@needs_links
 @over_path_per_key
-def test_a_planted_symlink_is_not_removed_through(planted_symlink):
-    """Deleting the key must leave both the link and what it points at.
+def test_a_planted_link_is_not_removed_through(planted_link):
+    """Deleting the key must leave both the planted name and what it names.
 
-    Contained even before the fix -- ``os.remove`` takes the link rather than
-    its target -- so this is the key-agreement rule rather than a containment
-    one: ``has`` reports no such key, and ``del_item`` acts on the key ``has``
-    reports. Removing the link would be the store tidying away something it
-    never created.
+    Contained even before the fix -- ``os.remove`` takes the name it is given,
+    not the file's other names -- so this is the key-agreement rule rather
+    than a containment one: ``has`` reports no such key, and ``del_item`` acts
+    on the key ``has`` reports. Removing it would be the store tidying away
+    something it never created.
     """
-    backend, link, outsider = planted_symlink
+    backend, entry, outsider = planted_link
 
     backend.del_item("k")
 
-    assert link.is_symlink(), "del_item removed a link the store did not create"
-    assert outsider.exists(), "del_item removed the link's target"
+    assert os.path.lexists(entry), (
+        "del_item removed a name the store did not create"
+    )
+    assert outsider.exists(), "del_item removed the file outside the store"
+
+
+@needs_links
+@over_path_per_key
+def test_the_entry_rule_does_not_rest_on_o_nofollow(
+    backend_cls, storage_dir, monkeypatch
+):
+    """The guard must hold where the platform has no ``O_NOFOLLOW``.
+
+    Windows is the platform in question and this suite does not run there, so
+    the flag is forced to the zero it would be rather than the branch going
+    unexercised. It was unexercised once: the code claimed ``_is_own_entry``
+    was the fallback and never called it, and measured with the flag at zero,
+    a planted symlink was read through and truncated on both backends while
+    ``keys`` and ``has`` correctly denied it.
+
+    What holds without the flag is that the open now consults the entry rule
+    first, which it never did; the ``fstat`` after the open covers the window
+    between the two and is pinned separately. So this spec is about the check
+    before the open rather than about Windows.
+    """
+    monkeypatch.setattr(disk_backend, "_O_NOFOLLOW", 0)
+
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    entry.symlink_to(outsider)
+    before = outsider.read_bytes()
+
+    try:
+        with pytest.raises(KeyError):
+            backend.deserialize("k")
+        with pytest.raises(OSError):
+            backend.serialize("k", "written by the store")
+        assert outsider.read_bytes() == before, (
+            "without O_NOFOLLOW the store wrote through a planted symlink"
+        )
+    finally:
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
+
+
+@needs_links
+@over_path_per_key
+def test_a_link_put_there_after_the_check_is_still_refused(
+    backend_cls, storage_dir, monkeypatch
+):
+    """The rule is asked of the open file too, not only of the path.
+
+    Vetting a path and opening it are two syscalls, and the name can change in
+    between. A hard link put there in that window passes the first ask -- the
+    entry was genuinely the store's when ``lstat`` looked -- and only the
+    ``fstat`` on the descriptor still sees that the file now open has a second
+    name. Without that second ask the write truncates the file outside.
+
+    Deterministic rather than raced: the swap is done from inside the vetting
+    call, which answers about the real entry exactly as it would have and
+    replaces it before returning. ``armed`` is emptied as the window is used,
+    so the spec fails rather than passes quietly if it never reaches it.
+    """
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    entry_path = os.path.abspath(entry)
+    before = outsider.read_bytes()
+
+    armed = []
+    real_lstat = disk_backend._lstat
+
+    def lstat_then_swap(path):
+        info = real_lstat(path)
+        if armed and os.path.abspath(path) == entry_path:
+            armed.pop()
+            os.remove(path)
+            os.link(outsider, path)
+        return info
+
+    def plant_a_real_entry():
+        if os.path.lexists(entry):
+            os.remove(entry)
+        WRITE_READABLE[backend_cls](entry, "the store's own value")
+        armed.append(True)
+
+    monkeypatch.setattr(disk_backend, "_lstat", lstat_then_swap)
+    try:
+        plant_a_real_entry()
+        with pytest.raises(KeyError):
+            backend.deserialize("k")
+
+        plant_a_real_entry()
+        with pytest.raises(OSError):
+            backend.serialize("k", "written by the store")
+
+        assert not armed, "the spec never reached the window it is about"
+        assert outsider.read_bytes() == before, (
+            "a link put there after the check was written through"
+        )
+    finally:
+        monkeypatch.undo()
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
