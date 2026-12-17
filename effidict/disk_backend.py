@@ -190,7 +190,7 @@ def _is_regular_file(path) -> bool:
 
     Follows a symlink, deliberately, and is asked only about a **store** path:
     a link to a real HDF5 file names that file, and opening it is what the
-    caller asked for. The per-key question is :func:`_is_own_entry`, which
+    caller asked for. The per-key question is :func:`_is_contained_entry`, which
     does not follow, because there the answer has to be about the entry rather
     than about whatever it points at.
     """
@@ -198,14 +198,20 @@ def _is_regular_file(path) -> bool:
     return info is not None and stat.S_ISREG(info.st_mode)
 
 
-def _is_own_entry(path) -> bool:
-    """Whether ``path`` is an entry a file-per-key store wrote for itself.
+def _is_contained_entry(path) -> bool:
+    """Whether reading or writing ``path`` stays inside the store's directory.
 
     A plain file at that exact path. Not a directory, not a fifo, and -- the
-    one that is easy to miss -- not a symlink, whatever it points at. The
-    store's entries are files it created inside its own directory; anything
-    else wearing an entry's name arrived from outside and is not this store's
-    to read, to overwrite or to remove.
+    one that is easy to miss -- not a symlink, whatever it points at. Each of
+    those is a name through which an operation on a key would reach somewhere
+    the store does not own.
+
+    **It does not establish that the store wrote the file**, and it cannot:
+    nothing in an inode records who made it, and a plain file somebody else
+    put in the directory is indistinguishable from one this store created.
+    What is ruled out is the *reaching outside*, which is the whole of what
+    these checks are for. :class:`DiskBackend` says what follows from that
+    about the directory itself.
 
     Measured before this existed: a symlink planted in a Pickle or JSON store
     and pointing at a file a directory above it was reported present by
@@ -245,20 +251,22 @@ def _is_sole_name(info) -> bool:
     the file outside the store left holding the value that was assigned.
 
     An entry this store wrote has exactly one name, so one is what is asked
-    for. The converse -- somebody hard-linking *to* a real entry from outside
-    -- makes the store refuse an entry that is genuinely its own, and that is
-    the right way round: nothing in the inode says which side made the link,
-    and whoever holds the other name can write through it whatever this store
-    decides.
+    for. That is a containment test, not a provenance one: it says the file
+    has no *other* name through which a write here would be felt elsewhere,
+    and says nothing about who created it. The converse -- somebody
+    hard-linking *to* a real entry from outside -- makes the store refuse an
+    entry that is genuinely its own, and that is the right way round: nothing
+    in the inode says which side made the link, and whoever holds the other
+    name can write through it whatever this store decides.
 
     Taken from a stat already in hand rather than from a path, so the open
-    path can ask it of a descriptor: see :func:`_open_own_entry`.
+    path can ask it of a descriptor: see :func:`_open_contained_entry`.
     """
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
-def _is_own_dir_entry(entry) -> bool:
-    """:func:`_is_own_entry` asked of a ``DirEntry`` from a listing.
+def _is_contained_dir_entry(entry) -> bool:
+    """:func:`_is_contained_entry` asked of a ``DirEntry`` from a listing.
 
     The same two facts from the entry's own ``lstat``, so ``keys`` and
     ``count`` report what ``has`` reports. That costs an ``lstat`` per entry,
@@ -278,8 +286,8 @@ def _is_own_dir_entry(entry) -> bool:
 
 #: ``O_NOFOLLOW`` where the platform has it, and nothing where it does not.
 #: It is no longer what makes the open safe, and the previous version of this
-#: note claiming :func:`_is_own_entry` was "the whole of the guard" on Windows
-#: was simply wrong: :func:`_open_own_entry` never called it, so with the flag
+#: note claiming :func:`_is_contained_entry` was "the whole of the guard" on Windows
+#: was simply wrong: :func:`_open_contained_entry` never called it, so with the flag
 #: at zero a planted symlink was still read and still truncated -- measured,
 #: with the flag forced to zero, on both backends. It calls it now, before the
 #: open, which is what holds with or without the flag.
@@ -289,7 +297,7 @@ def _is_own_dir_entry(entry) -> bool:
 #: where the checks either side of it can only decide what to do once it has.
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
-#: The access each mode :func:`_open_own_entry` is asked for, and nothing
+#: The access each mode :func:`_open_contained_entry` is asked for, and nothing
 #: else: ``O_CREAT``, ``O_EXCL`` and ``O_TRUNC`` are decided there, because
 #: when they are applied is the whole of the ordering that makes the check
 #: worth anything.
@@ -303,13 +311,17 @@ _ENTRY_FLAGS = {
 _WRITE_MODES = ("w", "wb")
 
 
-def _open_own_entry(path, mode):
-    """``open``, for a file the store wrote itself and nothing else.
+def _open_contained_entry(path, mode):
+    """``open``, for a name that reaches nowhere outside the store.
 
-    Three things can be at an entry's name without being the entry: a
-    symlink, a hard link to a file elsewhere, and anything that is not a plain
-    file. Two of the three reach outside the store, and the one flag that is
+    Three things can be at an entry's name without being an entry: a symlink,
+    a hard link to a file elsewhere, and anything that is not a plain file.
+    Two of the three reach outside the store, and the one flag that is
     usually reached for covers only the first of them.
+
+    A plain file somebody else put there is not among them and is opened like
+    any entry; :class:`DiskBackend` says why that is the boundary rather than
+    an oversight.
 
     The rule is asked twice, of two different things. ``lstat`` vets the path
     before the open, which is what answers a link that is simply *there* --
@@ -405,8 +417,8 @@ def _obstructed_at(path) -> str:
 
 def _obstructed_entry_at(path) -> str:
     return (
-        f"{path!r} is not an entry of this store: the name is taken by "
-        f"something the store did not write"
+        f"{path!r} cannot be an entry of this store: the name is taken by "
+        f"something that reaches outside it"
     )
 
 
@@ -460,6 +472,32 @@ class DiskBackend(ABC):
       ``NotImplementedError``. ``reversed(d)`` likewise used to return a
       ``reversed`` object that failed later on iteration, and now raises
       immediately.
+
+    **The storage location is trusted, and has to be.** The containment rules
+    on the file-per-key backends decide whether an operation on a key stays
+    inside the store's directory; they do not, and cannot, decide who wrote
+    what is in it. A plain file somebody else puts there is a plain file:
+    measured, it is listed by ``keys``, reported by ``has``, returned by
+    ``deserialize`` as that key's value, and replaced by ``serialize``. No
+    check on an inode can separate it from an entry, because an inode records
+    no such thing -- and anyone who can add a file there can equally rewrite
+    one the store did create, which no provenance test would catch either.
+
+    For :class:`PickleBackend` that is the ordinary ``pickle`` warning with
+    this library's name on it: ``deserialize`` unpickles, unpickling runs
+    whatever the data says to run, and measured, a planted file whose
+    ``__reduce__`` names a callable had that callable called on the next read
+    of the key. Give a store a location only as trustworthy as the process
+    reading it -- not a world-writable directory, not a shared scratch path --
+    or use :class:`JSONBackend` or :class:`SqliteBackend`, whose decoders
+    construct no objects of the caller's choosing.
+
+    Real ownership would be a mechanism rather than a check: a manifest the
+    store keeps, or a directory only it can write. Neither is here, so the
+    boundary is stated instead of implied, and asserted rather than only
+    stated -- ``test_the_store_directory_is_trusted`` and
+    ``test_a_planted_pickle_entry_runs_what_the_file_says`` both fail if it
+    moves, so tightening it is a deliberate act rather than a silent one.
     """
 
     #: Whether this backend's storage is a directory holding many files or a
@@ -1226,7 +1264,7 @@ class SqliteBackend(DiskBackend):
                 # goes, which leaves the store half destroyed by a file that
                 # was never part of it. The same rule the containment oracle
                 # applies to the same three names.
-                if not _is_own_entry(sidecar):
+                if not _is_contained_entry(sidecar):
                     continue
                 try:
                     os.remove(sidecar)
@@ -1245,13 +1283,13 @@ class PickleBackend(DiskBackend):
 
         Still ``os.path.join`` rather than :meth:`_entry_path`: the write side
         is deliberately not routed through there, for the reason that method
-        gives. ``_open_own_entry`` is a different rule and belongs on both
+        gives. ``_open_contained_entry`` is a different rule and belongs on both
         sides -- it is about what is *at* the path, not about what the key is
         allowed to name, and issue 7.1 refusing ``"../escaped"`` would not
         have stopped a link called ``"k"``.
         """
         self._refuse_write()
-        with _open_own_entry(os.path.join(self.storage_path, key), "wb") as f:
+        with _open_contained_entry(os.path.join(self.storage_path, key), "wb") as f:
             pickle.dump(value, f)
 
     def _entry_path(self, key):
@@ -1282,7 +1320,7 @@ class PickleBackend(DiskBackend):
         if path is None:
             raise KeyError(key)
         try:
-            with _open_own_entry(path, "rb") as f:
+            with _open_contained_entry(path, "rb") as f:
                 return pickle.load(f)
         except (FileNotFoundError, FileExistsError):
             # Nothing there, or something there that is not this store's
@@ -1294,7 +1332,7 @@ class PickleBackend(DiskBackend):
     def del_item(self, key):
         self._refuse_write()
         path = self._entry_path(key)
-        if path is None or not _is_own_entry(path):
+        if path is None or not _is_contained_entry(path):
             # Not this store's to remove. ``os.remove`` would take the link
             # itself rather than its target, so this is not a containment
             # hole -- it is the same rule as everywhere else: ``del_item``
@@ -1307,19 +1345,19 @@ class PickleBackend(DiskBackend):
 
     def keys(self):
         with os.scandir(self.storage_path) as entries:
-            return [e.name for e in entries if _is_own_dir_entry(e)]
+            return [e.name for e in entries if _is_contained_dir_entry(e)]
 
     def has(self, key) -> bool:
         """Whether this key's file is there -- one ``stat``, not a listing.
 
-        The miss is checked, not the hit: :func:`_is_own_entry` answers
+        The miss is checked, not the hit: :func:`_is_contained_entry` answers
         ``False`` for a key of a store that is no longer there, which is the
         shape of HDF5's ``in`` from issue 2.2's fifth finding. Refusing from
         inside the probe lets ``_absent_if_unnameable`` decide as it does
         everywhere else.
         """
         def probe():
-            present = _is_own_entry(os.path.join(self.storage_path, key))
+            present = _is_contained_entry(os.path.join(self.storage_path, key))
             if not present:
                 self._refuse_if_the_store_is_gone()
             return present
@@ -1333,10 +1371,10 @@ class PickleBackend(DiskBackend):
 
         Counts what :meth:`keys` lists, by the same test, so a planted
         directory, symlink or hard link is not an entry here either.
-        :func:`_is_own_dir_entry` says what that costs.
+        :func:`_is_contained_dir_entry` says what that costs.
         """
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for e in entries if _is_own_dir_entry(e))
+            return sum(1 for e in entries if _is_contained_dir_entry(e))
 
     def destroy(self):
         self._refuse_destroy()
@@ -1684,7 +1722,7 @@ class JSONBackend(DiskBackend):
     def serialize(self, key, value):
         """The same no-follow write as Pickle's, for the same reason."""
         self._refuse_write()
-        with _open_own_entry(self._file_path(key), "w") as f:
+        with _open_contained_entry(self._file_path(key), "w") as f:
             json.dump(value, f)
 
     def deserialize(self, key):
@@ -1692,7 +1730,7 @@ class JSONBackend(DiskBackend):
         if path is None:
             raise KeyError(key)
         try:
-            with _open_own_entry(path, "r") as f:
+            with _open_contained_entry(path, "r") as f:
                 return json.load(f)
         except (FileNotFoundError, FileExistsError):
             # Nothing there, or something there that is not this store's
@@ -1704,7 +1742,7 @@ class JSONBackend(DiskBackend):
     def del_item(self, key):
         self._refuse_write()
         path = self._entry_path(key)
-        if path is None or not _is_own_entry(path):
+        if path is None or not _is_contained_entry(path):
             # Not this store's to remove; see Pickle's.
             return
         try:
@@ -1717,13 +1755,13 @@ class JSONBackend(DiskBackend):
             return [
                 os.path.splitext(e.name)[0]
                 for e in entries
-                if _is_own_dir_entry(e)
+                if _is_contained_dir_entry(e)
             ]
 
     def has(self, key) -> bool:
         """The same miss-side check as Pickle's, for the same reason."""
         def probe():
-            present = _is_own_entry(self._file_path(key))
+            present = _is_contained_entry(self._file_path(key))
             if not present:
                 self._refuse_if_the_store_is_gone()
             return present
@@ -1735,7 +1773,7 @@ class JSONBackend(DiskBackend):
     def count(self) -> int:
         """Counts what :meth:`keys` lists, by the same test. See Pickle's."""
         with os.scandir(self.storage_path) as entries:
-            return sum(1 for e in entries if _is_own_dir_entry(e))
+            return sum(1 for e in entries if _is_contained_dir_entry(e))
 
     def destroy(self):
         self._refuse_destroy()

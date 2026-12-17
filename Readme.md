@@ -106,12 +106,21 @@ Notes:
   backends built on the same path address the same store; use `temporary()` for a scratch
   store at a path nothing else will be handed. A link to a store is that store, on every
   backend.
-- Pickle and JSON keep one file per key, and **an entry is a plain file, with one name,
-  that the store wrote itself**. Anything else sharing that directory — a symlink, a hard
-  link to a file elsewhere, a subdirectory — is not an entry: it is not listed by
-  `keys()`, not counted, not read, not removed, and writing a key whose name is already
-  taken by one raises rather than opening it. The store does not reach outside its own
-  directory, and it does not tidy away what it did not put there.
+- Pickle and JSON keep one file per key, and **an entry is a plain file with one name**.
+  Anything else sharing that directory — a symlink, a hard link to a file elsewhere, a
+  subdirectory — is not an entry: it is not listed by `keys()`, not counted, not read,
+  not removed, and writing a key whose name is already taken by one raises rather than
+  opening it. The store does not reach outside its own directory, and it does not tidy
+  away what it did not put there.
+- **The storage location is trusted.** That rule decides whether an operation on a key
+  stays inside the store's directory; it cannot decide who wrote what is in it. A plain
+  file someone else puts there is read as that key's value and replaced when the key is
+  written — no check on a file can tell it from an entry, and anyone who can add one can
+  equally rewrite an entry the store did create. For `PickleBackend` that is the usual
+  `pickle` warning: reading a key unpickles, and unpickling runs what the data says to
+  run. Give a store a location as trustworthy as the process reading it, or use
+  `JSONBackend` or `SqliteBackend`, whose decoders build no objects of the file's
+  choosing.
 
 ## Cleanup and lifecycle
 

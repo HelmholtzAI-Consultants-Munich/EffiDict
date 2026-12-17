@@ -855,7 +855,7 @@ def test_the_entry_rule_does_not_rest_on_o_nofollow(
 
     Windows is the platform in question and this suite does not run there, so
     the flag is forced to the zero it would be rather than the branch going
-    unexercised. It was unexercised once: the code claimed ``_is_own_entry``
+    unexercised. It was unexercised once: the code claimed ``_is_contained_entry``
     was the fallback and never called it, and measured with the flag at zero,
     a planted symlink was read through and truncated on both backends while
     ``keys`` and ``has`` correctly denied it.
@@ -949,3 +949,85 @@ def test_a_link_put_there_after_the_check_is_still_refused(
         release_store(backend)
         if outsider.exists():
             outsider.unlink()
+
+
+#: What a planted file's payload calls, so the spec below can see that it was
+#: called. A module-level function because that is what ``pickle`` can name by
+#: reference, and one that does nothing because the point is only that the
+#: file chose it.
+_PAYLOAD_MARKER = "a callable the file named"
+
+
+def _named_by_a_planted_payload():
+    return _PAYLOAD_MARKER
+
+
+class _PlantedPayload:
+    """Pickles as "call that function", rather than as any value at all."""
+
+    def __reduce__(self):
+        return (_named_by_a_planted_payload, ())
+
+
+@over_path_per_key
+def test_the_store_directory_is_trusted(backend_cls, storage_dir):
+    """A plain file someone else put in the store **is** an entry, by design.
+
+    The boundary, written down where it can be seen rather than left to be
+    discovered. The containment rules decide whether an operation on a key
+    stays inside the store's directory; they cannot decide who wrote what is
+    in it, because nothing in a file records that. A plain file has one name
+    and reaches nowhere, so it passes every test there is to apply, and the
+    store treats it as the entry it looks like.
+
+    Nor would a provenance check help if one existed: anyone able to add a
+    file to the directory can equally rewrite an entry the store did create.
+    The answer is the location, not the check -- see :class:`DiskBackend` and
+    the Readme, which say to give a store somewhere as trustworthy as the
+    process reading it.
+
+    Asserted rather than merely described so that tightening it is deliberate:
+    a backend that starts refusing planted files fails here, and whoever makes
+    that change updates this spec and the documented boundary together.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    try:
+        WRITE_READABLE[backend_cls](entry, "planted by someone else")
+
+        assert backend.keys() == ["k"]
+        assert backend.count() == 1
+        assert backend.has("k") is True
+        assert backend.deserialize("k") == "planted by someone else"
+
+        backend.serialize("k", "the store's value")
+        assert backend.deserialize("k") == "the store's value", (
+            "writing the key did not replace the planted file"
+        )
+    finally:
+        release_store(backend)
+
+
+def test_a_planted_pickle_entry_runs_what_the_file_says(storage_dir):
+    """Reading a planted ``PickleBackend`` entry calls what the file names.
+
+    ``pickle``'s own property, with this library's name on it: ``deserialize``
+    unpickles, and unpickling runs whatever the data says to run. Pinned on
+    the backend rather than taken on trust from ``pickle``'s documentation,
+    because it is the consequence that makes the trust boundary above matter
+    rather than merely untidy -- and because the day a restricted unpickler
+    arrives, this is the spec that says so.
+
+    The payload names a function in this file that returns a string and does
+    nothing else. What it proves is that the *file* chose which callable ran.
+    """
+    backend = PickleBackend(str(storage_dir / "store"))
+    entry = storage_dir / "store" / "k"
+    try:
+        entry.write_bytes(pickle.dumps(_PlantedPayload()))
+
+        assert backend.deserialize("k") == _PAYLOAD_MARKER, (
+            "the payload named by the planted file was not the thing that ran"
+        )
+    finally:
+        release_store(backend)
