@@ -12,13 +12,19 @@ re-derives it on every run so it cannot go stale.
 
 from __future__ import annotations
 
+import json
 import os
+import pickle
 import shutil
 import unicodedata
 
 import pytest
 
-from effidict import Hdf5Backend, JSONBackend, PickleBackend
+from effidict import EffiDict, Hdf5Backend, JSONBackend, PickleBackend, SqliteBackend
+from effidict import disk_backend
+
+from .conftest import release_store
+from .helpers import SIDECAR_SUFFIXES
 
 #: Keys that exercise the boundary between "key as data" and "key as location".
 KEY_PROBES = {
@@ -115,11 +121,35 @@ def _entries_outside(backend):
             break
         current = parent
 
+    # The store's own sidecars are the store. SQLite in WAL mode keeps
+    # ``store.db-wal`` and ``store.db-shm`` beside the database, so without this
+    # every SQLite write would be reported as writing outside its own store.
+    #
+    # Narrow on three counts, because an exemption is a hole in the one oracle
+    # every containment spec in this file reads. Only SQLite keeps sidecars, so
+    # only SQLite gets the exemption: a Pickle store named ``store`` is a
+    # *directory*, and the key ``../store-wal`` writes a real escape wearing
+    # exactly that name. Only exact names count, never a prefix. And only a
+    # regular file, since a directory or a symlink by that name is not
+    # something SQLite wrote.
+    sidecars = set()
+    if isinstance(backend, SqliteBackend):
+        sidecars = {
+            os.path.abspath(os.fsdecode(store) + suffix)
+            for suffix in SIDECAR_SUFFIXES
+        }
+
     outside = []
     for dirpath, dirnames, filenames in os.walk(root):
         for name in list(dirnames) + list(filenames):
             entry = os.path.join(dirpath, name)
             if _is_inside(entry, store):
+                continue
+            if (
+                os.path.abspath(entry) in sidecars
+                and os.path.isfile(entry)
+                and not os.path.islink(entry)
+            ):
                 continue
             if os.path.abspath(entry) in ancestors:
                 continue
@@ -294,7 +324,9 @@ def test_key_traversal_is_neutralised(request, backend_cls, probe_backend):
                 strict=True,
                 reason=(
                     f"{backend_cls.__name__} joins the key onto its storage path "
-                    f"unsanitised, so '..' writes outside the store (issue 7.1)"
+                    f"unsanitised, so '..' writes outside the store (issue 7.1). "
+                    f"The Readme carries this as a known gap: clearing this "
+                    f"marker is where that bullet goes"
                 ),
             )
         )
@@ -348,7 +380,8 @@ def test_keys_cannot_write_outside_the_storage_tree(
                 reason=(
                     f"{backend_cls.__name__} joins the key onto its storage path "
                     f"unsanitised, so a {label} key writes outside the store "
-                    f"(issue 7.1)"
+                    f"(issue 7.1). The Readme carries this as a known gap: "
+                    f"clearing this marker is where that bullet goes"
                 ),
             )
         )
@@ -370,6 +403,51 @@ def test_keys_cannot_write_outside_the_storage_tree(
         # Removed here, not by the leak detector: the sentinel is outside
         # storage_dir by design, so nothing else cleans it up.
         shutil.rmtree(sentinel, ignore_errors=True)
+
+
+def test_a_key_the_store_never_held_cannot_delete_a_file_beside_it(
+    backend_cls, policy_cls, probe_backend
+):
+    """Membership decides deletion, so a probe that escapes is a delete that escapes.
+
+    Regression from issue 2.2. ``Store.delete`` refuses a key the store does
+    not have, and that refusal was the only thing standing between a traversal
+    key and an unrelated file: while ``has`` answered from the key listing it
+    could never name one. The point lookup that replaced it joined the key onto
+    the storage path, so ``'../outsider'`` found a real file one level up,
+    membership said yes, and the delete went through. Reproduced against
+    Pickle and JSON; SQLite keeps keys in a column and HDF5 resolves them
+    inside its own file, so neither reached the filesystem.
+
+    Distinct from ``test_keys_cannot_write_outside_the_storage_tree`` above,
+    which is about a key this store *writes*. This one is about a path the
+    store never held at all.
+
+    Refusing such a key outright is issue 7.1's answer and would satisfy this
+    spec too. What must not happen is the file disappearing.
+    """
+    beside_the_store = os.path.dirname(probe_backend.storage_path)
+    outsider = os.path.join(beside_the_store, "outsider")
+    with open(outsider, "w") as handle:
+        handle.write("not the store's")
+    # Both namings, so the spec does not have to know which backend is running.
+    outsider_json = outsider + ".json"
+    with open(outsider_json, "w") as handle:
+        handle.write("not the store's either")
+
+    d = EffiDict(probe_backend, policy_cls(), max_in_memory=4)
+    d["inside"] = "v"
+
+    assert "../outsider" not in d, "a file beside the store answered as a key"
+    with pytest.raises(KeyError):
+        del d["../outsider"]
+
+    assert os.path.exists(outsider), (
+        "deleting a key the store never held removed a file beside it"
+    )
+    assert os.path.exists(outsider_json), (
+        "deleting a key the store never held removed a file beside it"
+    )
 
 
 def test_traversal_key_round_trips(request, backend_cls, probe_backend):
@@ -409,6 +487,39 @@ def test_empty_and_overlong_keys(request, backend_cls, probe_backend, label):
     assert _roundtrip(probe_backend, KEY_PROBES[label]) == "ok"
 
 
+@pytest.mark.parametrize("label", sorted(KEY_PROBES))
+def test_has_agrees_with_keys_about_every_probe(probe_backend, label):
+    """Whatever a probe key becomes on the way in, ``has`` must match the listing.
+
+    The round-trip specs above ask whether a key survives. This asks the
+    narrower question that still has to hold when it does not: a backend may
+    refuse the key, mangle it, or store it faithfully -- all three are answers
+    issue 7.1 will revisit -- but ``has`` and ``keys`` must give the same
+    account of what is in the store, because what is built on them assumes it.
+    ``Store.count`` counts a cached key only when the backend says it does not
+    have it, and ``Store.delete`` refuses a key the store says it lacks.
+
+    Regression. HDF5's ``has`` borrowed the filesystem's name rule and read
+    ``".."`` as the parent directory. HDF5 is not a filesystem and ``".."`` is
+    an ordinary dataset name there -- ``BROKEN_KEYS`` above says as much,
+    listing only the two file-per-key backends as broken for ``dotdot``, and
+    ``test_key_table_matches_reality`` re-derives that every run. ``keys()``
+    reported the key while ``has`` denied it, which left ``del d['..']``
+    raising ``KeyError`` on a key the store held and ``len()`` counting a
+    dual-resident one twice.
+    """
+    key = KEY_PROBES[label]
+    try:
+        probe_backend.serialize(key, "v")
+    except Exception:  # noqa: BLE001 - refusing the key is one of the answers
+        return
+
+    assert probe_backend.has(key) is (key in probe_backend.keys()), (
+        f"has({key!r}) said {probe_backend.has(key)} while keys() reports "
+        f"{probe_backend.keys()}"
+    )
+
+
 # --------------------------------------------------------------------------
 # self-check: the tables above must keep matching reality
 # --------------------------------------------------------------------------
@@ -424,6 +535,56 @@ def test_key_table_matches_reality(backend_cls, probe_backend, label):
         f"{backend_cls.__name__} / {label}: table says "
         f"{'broken' if expected_broken else 'ok'}, reality says {verdict}"
     )
+
+
+def test_the_oracle_does_not_exempt_an_escape_named_like_a_sidecar(storage_dir):
+    """The sidecar exemption has to be exact, or the oracle stops reporting.
+
+    ``_entries_outside`` ignores ``store-wal`` and ``store-shm`` because SQLite
+    in WAL mode really does keep them beside its database. Nothing else does,
+    and a Pickle store named ``store`` is a directory: the key ``../store-wal``
+    puts a real escape beside it with precisely that name. Waved through, it
+    would not be one escape missed but every containment spec in this file
+    reading an oracle that had been taught to look away.
+    """
+    inner = storage_dir / "inner"
+    inner.mkdir()
+    backend = PickleBackend(str(inner / "store"))
+
+    try:
+        backend.serialize("../store-wal", "v")
+
+        assert _entries_outside(backend) == ["inner/store-wal"], (
+            "an escape named like a SQLite sidecar was exempted from the "
+            "containment check"
+        )
+    finally:
+        shutil.rmtree(inner, ignore_errors=True)
+
+
+def test_the_oracle_exempts_only_a_sidecar_sqlite_could_have_written(storage_dir):
+    """A name is not ownership, in the one direction the exemption allows.
+
+    SQLite's sidecars are plain files beside the database. A *directory* by
+    that name is something else that arrived there, and the point of the
+    exemption is that the store's own files are not escapes -- not that the
+    name is a pass. Pins both halves at once: the two real sidecars are
+    exempted, and the lookalike directory is still reported.
+    """
+    inner = storage_dir / "inner"
+    inner.mkdir()
+    backend = SqliteBackend(str(inner / "store"))
+
+    try:
+        backend.serialize("k", "v")  # forces the WAL sidecars into existence
+        (inner / "store-journal").mkdir()
+
+        assert _entries_outside(backend) == ["inner/store-journal"], (
+            "the exemption covers more, or less, than SQLite's own sidecars"
+        )
+    finally:
+        backend.destroy()
+        shutil.rmtree(inner, ignore_errors=True)
 
 
 def test_traversal_escape_table_matches_reality(backend_cls, probe_backend):
@@ -523,3 +684,388 @@ def test_keys_differing_only_by_case_or_normalization_stay_distinct(
         f"writing {second!r} overwrote {first!r}"
     )
     assert probe_backend.deserialize(second) == "second-value"
+
+
+#: Where each file-per-key backend keeps the entry for a key. Spelled out
+#: rather than read back from the backend, so a spec that plants something at
+#: an entry's name plants it where the backend will really look rather than
+#: wherever the backend currently says it looks.
+ENTRY_NAME = {
+    PickleBackend: "{key}",
+    JSONBackend: "{key}.json",
+}
+
+#: How to write a value the backend's own codec can read, used to fill the file
+#: *outside* the store. Readable on purpose: filled with arbitrary bytes, a
+#: backend that followed the link would fail to decode and the read spec would
+#: pass for the wrong reason, hiding that it had opened a file it has no
+#: business opening.
+WRITE_READABLE = {
+    PickleBackend: lambda path, value: path.write_bytes(pickle.dumps(value)),
+    JSONBackend: lambda path, value: path.write_text(json.dumps(value)),
+}
+
+OUTSIDE_VALUE = "outside the store"
+
+#: The two backends with an entry per key. HDF5 keeps its datasets inside one
+#: file and SQLite keeps its keys in a column, so neither has a name in a
+#: directory for anything to be planted at.
+over_path_per_key = pytest.mark.parametrize(
+    "backend_cls",
+    [
+        pytest.param(cls, id=cls.__name__)
+        for cls in sorted(PATH_PER_KEY_BACKENDS, key=lambda c: c.__name__)
+    ],
+)
+
+needs_links = pytest.mark.skipif(
+    os.name != "posix", reason="links need privilege on Windows"
+)
+
+#: How each kind of planted link is made, and what each one stands for.
+#:
+#: A symlink is a name that *points* at the outside file, and declining to
+#: follow it is the whole answer. A hard link is a second *name for the same
+#: inode*: there is nothing to follow, the two names are equal, and nothing in
+#: the inode says which was made first -- so ``lstat`` and ``O_NOFOLLOW``
+#: together still let it through, and the rule has to be about how many names
+#: the file has rather than about what kind of name this one is.
+PLANTED_LINKS = {
+    "hardlink": lambda link, target: os.link(target, link),
+    "symlink": lambda link, target: link.symlink_to(target),
+}
+
+
+@pytest.fixture(params=sorted(PLANTED_LINKS), ids=sorted(PLANTED_LINKS))
+def planted_link(request, backend_cls, storage_dir):
+    """A store whose entry for ``"k"`` is a link to a file outside it.
+
+    Planted, not written by the backend, which is the whole point: an entry's
+    name can be taken by something the store never created, and what the store
+    then does about it is what the specs below are for. A store directory is
+    an ordinary directory on an ordinary filesystem, shared with whatever else
+    the user or another process puts there.
+
+    The target sits beside the store rather than deep outside it, because
+    ``storage_dir`` is where the leak detector can see it and because one
+    directory up is already outside: containment is not a matter of distance.
+    """
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    PLANTED_LINKS[request.param](entry, outsider)
+    try:
+        yield backend, entry, outsider
+    finally:
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
+
+
+@needs_links
+@over_path_per_key
+def test_a_planted_link_is_not_an_entry(planted_link):
+    """``keys``, ``count`` and ``has`` must all deny it, and agree while they do.
+
+    One spec for the three because they are one question asked three ways, and
+    the answers used to depend on which way you asked. Measured before the
+    fix, for both kinds of link: ``keys()`` listed it and ``has`` said
+    ``True`` -- agreeing, and both wrong. Measured on a planted *directory*,
+    which needs no link at all: ``keys()`` listed it, ``count()`` counted it
+    and ``has`` denied it, so the disagreement was there before any of this.
+    """
+    backend, _entry, _outsider = planted_link
+
+    assert backend.keys() == [], (
+        f"a planted link was listed as a key: {backend.keys()!r}"
+    )
+    assert backend.count() == 0, "a planted link was counted as an entry"
+    assert backend.has("k") is False, "a planted link was reported present"
+
+
+@needs_links
+@over_path_per_key
+def test_a_planted_link_is_not_read_through(planted_link):
+    """Reading the key must not return the contents of the file outside.
+
+    Measured before the fix, on both backends and both kinds of link:
+    ``deserialize("k")`` returned ``'outside the store'`` -- the whole of a
+    file beside the store, handed back as the value of a key.
+    """
+    backend, _entry, _outsider = planted_link
+
+    with pytest.raises(KeyError):
+        backend.deserialize("k")
+
+
+@needs_links
+@over_path_per_key
+def test_a_planted_link_is_not_written_through(planted_link):
+    """Writing the key must not touch the file outside the store.
+
+    The destructive half, and measured before the fix on both backends and
+    both kinds of link: the file beside the store came back holding the value
+    that had been assigned to ``d["k"]``.
+
+    Refusing is the answer rather than unlinking the planted name and writing
+    a real entry in its place: the store did not put that name there, and
+    removing somebody else's file to make room is a worse answer than saying
+    the name is taken.
+    """
+    backend, entry, outsider = planted_link
+    before = outsider.read_bytes()
+
+    with pytest.raises(OSError):
+        backend.serialize("k", "written by the store")
+
+    assert outsider.read_bytes() == before, (
+        "writing a key changed a file outside the store"
+    )
+    assert os.path.samefile(entry, outsider), (
+        "the write replaced the planted link with an entry of its own"
+    )
+
+
+@needs_links
+@over_path_per_key
+def test_a_planted_link_is_not_removed_through(planted_link):
+    """Deleting the key must leave both the planted name and what it names.
+
+    Contained even before the fix -- ``os.remove`` takes the name it is given,
+    not the file's other names -- so this is the key-agreement rule rather
+    than a containment one: ``has`` reports no such key, and ``del_item`` acts
+    on the key ``has`` reports. Removing it would be the store tidying away
+    something it never created.
+    """
+    backend, entry, outsider = planted_link
+
+    backend.del_item("k")
+
+    assert os.path.lexists(entry), (
+        "del_item removed a name the store did not create"
+    )
+    assert outsider.exists(), "del_item removed the file outside the store"
+
+
+@needs_links
+@over_path_per_key
+def test_the_entry_rule_does_not_rest_on_o_nofollow(
+    backend_cls, storage_dir, monkeypatch
+):
+    """The guard must hold where the platform has no ``O_NOFOLLOW``.
+
+    Windows is the platform in question and this suite does not run there, so
+    the flag is forced to the zero it would be rather than the branch going
+    unexercised. It was unexercised once: the code claimed ``_is_contained_entry``
+    was the fallback and never called it, and measured with the flag at zero,
+    a planted symlink was read through and truncated on both backends while
+    ``keys`` and ``has`` correctly denied it.
+
+    What holds without the flag is that the open now consults the entry rule
+    first, which it never did; the ``fstat`` after the open covers the window
+    between the two and is pinned separately. So this spec is about the check
+    before the open rather than about Windows.
+    """
+    monkeypatch.setattr(disk_backend, "_O_NOFOLLOW", 0)
+
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    entry.symlink_to(outsider)
+    before = outsider.read_bytes()
+
+    try:
+        with pytest.raises(KeyError):
+            backend.deserialize("k")
+        with pytest.raises(OSError):
+            backend.serialize("k", "written by the store")
+        assert outsider.read_bytes() == before, (
+            "without O_NOFOLLOW the store wrote through a planted symlink"
+        )
+    finally:
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
+
+
+@needs_links
+@over_path_per_key
+def test_a_link_put_there_after_the_check_is_still_refused(
+    backend_cls, storage_dir, monkeypatch
+):
+    """The rule is asked of the open file too, not only of the path.
+
+    Vetting a path and opening it are two syscalls, and the name can change in
+    between. A hard link put there in that window passes the first ask -- the
+    entry was genuinely the store's when ``lstat`` looked -- and only the
+    ``fstat`` on the descriptor still sees that the file now open has a second
+    name. Without that second ask the write truncates the file outside.
+
+    Deterministic rather than raced: the swap is done from inside the vetting
+    call, which answers about the real entry exactly as it would have and
+    replaces it before returning. ``armed`` is emptied as the window is used,
+    so the spec fails rather than passes quietly if it never reaches it.
+    """
+    outsider = storage_dir / "outsider"
+    WRITE_READABLE[backend_cls](outsider, OUTSIDE_VALUE)
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    entry_path = os.path.abspath(entry)
+    before = outsider.read_bytes()
+
+    armed = []
+    real_lstat = disk_backend._lstat
+
+    def lstat_then_swap(path):
+        info = real_lstat(path)
+        if armed and os.path.abspath(path) == entry_path:
+            armed.pop()
+            os.remove(path)
+            os.link(outsider, path)
+        return info
+
+    def plant_a_real_entry():
+        if os.path.lexists(entry):
+            os.remove(entry)
+        WRITE_READABLE[backend_cls](entry, "the store's own value")
+        armed.append(True)
+
+    monkeypatch.setattr(disk_backend, "_lstat", lstat_then_swap)
+    try:
+        plant_a_real_entry()
+        with pytest.raises(KeyError):
+            backend.deserialize("k")
+
+        plant_a_real_entry()
+        with pytest.raises(OSError):
+            backend.serialize("k", "written by the store")
+
+        assert not armed, "the spec never reached the window it is about"
+        assert outsider.read_bytes() == before, (
+            "a link put there after the check was written through"
+        )
+    finally:
+        monkeypatch.undo()
+        release_store(backend)
+        if outsider.exists():
+            outsider.unlink()
+
+
+#: What a planted file's payload calls, so the spec below can see that it was
+#: called. A module-level function because that is what ``pickle`` can name by
+#: reference, and one that does nothing because the point is only that the
+#: file chose it.
+_PAYLOAD_MARKER = "a callable the file named"
+
+
+def _named_by_a_planted_payload():
+    return _PAYLOAD_MARKER
+
+
+class _PlantedPayload:
+    """Pickles as "call that function", rather than as any value at all."""
+
+    def __reduce__(self):
+        return (_named_by_a_planted_payload, ())
+
+
+@over_path_per_key
+def test_the_store_directory_is_trusted(backend_cls, storage_dir):
+    """A plain file someone else put in the store **is** an entry, by design.
+
+    The boundary, written down where it can be seen rather than left to be
+    discovered. The containment rules decide whether an operation on a key
+    stays inside the store's directory; they cannot decide who wrote what is
+    in it, because nothing in a file records that. A plain file has one name
+    and reaches nowhere, so it passes every test there is to apply, and the
+    store treats it as the entry it looks like.
+
+    Nor would a provenance check help if one existed: anyone able to add a
+    file to the directory can equally rewrite an entry the store did create.
+    The answer is the location, not the check -- see :class:`DiskBackend` and
+    the Readme, which say to give a store somewhere as trustworthy as the
+    process reading it.
+
+    Asserted rather than merely described so that tightening it is deliberate:
+    a backend that starts refusing planted files fails here, and whoever makes
+    that change updates this spec and the documented boundary together.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    entry = storage_dir / "store" / ENTRY_NAME[backend_cls].format(key="k")
+    try:
+        WRITE_READABLE[backend_cls](entry, "planted by someone else")
+
+        assert backend.keys() == ["k"]
+        assert backend.count() == 1
+        assert backend.has("k") is True
+        assert backend.deserialize("k") == "planted by someone else"
+
+        backend.serialize("k", "the store's value")
+        assert backend.deserialize("k") == "the store's value", (
+            "writing the key did not replace the planted file"
+        )
+    finally:
+        release_store(backend)
+
+
+def test_a_planted_pickle_entry_runs_what_the_file_says(storage_dir):
+    """Reading a planted ``PickleBackend`` entry calls what the file names.
+
+    ``pickle``'s own property, with this library's name on it: ``deserialize``
+    unpickles, and unpickling runs whatever the data says to run. Pinned on
+    the backend rather than taken on trust from ``pickle``'s documentation,
+    because it is the consequence that makes the trust boundary above matter
+    rather than merely untidy -- and because the day a restricted unpickler
+    arrives, this is the spec that says so.
+
+    The payload names a function in this file that returns a string and does
+    nothing else. What it proves is that the *file* chose which callable ran.
+    """
+    backend = PickleBackend(str(storage_dir / "store"))
+    entry = storage_dir / "store" / "k"
+    try:
+        entry.write_bytes(pickle.dumps(_PlantedPayload()))
+
+        assert backend.deserialize("k") == _PAYLOAD_MARKER, (
+            "the payload named by the planted file was not the thing that ran"
+        )
+    finally:
+        release_store(backend)
+
+
+@over_path_per_key
+def test_an_escaping_key_is_lost_as_well_as_misplaced(backend_cls, probe_backend):
+    """A key that writes outside the store cannot be read back either.
+
+    The other half of the known gap, and the half nothing stated. The
+    containment specs above say the file lands outside; this says what happens
+    to the *value*. ``serialize`` joins the key on unsanitised while ``has``,
+    ``deserialize`` and ``del_item`` all go through ``_entry_path``, which
+    refuses it -- so the write succeeds, somewhere else, and every way back to
+    it answers "no such key". Measured: the file appears beside the store,
+    ``keys()`` stays empty and ``has`` says ``False`` about the key just
+    written.
+
+    Asserted so the Readme's "unreachable as well as misplaced" is a fact
+    about the code rather than a claim about it. It goes when issue 7.1 lands,
+    together with that bullet and the strict markers above: once the key is
+    encoded into a safe name it will round-trip like any other, and this spec
+    will be describing something that no longer happens.
+    """
+    assert backend_cls in TRAVERSAL_ESCAPES, (
+        "this spec describes the escaping backends; the table no longer says "
+        "this one escapes"
+    )
+    key = KEY_PROBES["traversal"]
+
+    probe_backend.serialize(key, "v")
+
+    assert probe_backend.keys() == [], (
+        f"the escaping write was listed after all: {probe_backend.keys()!r}"
+    )
+    assert probe_backend.has(key) is False
+    with pytest.raises(KeyError):
+        probe_backend.deserialize(key)

@@ -142,9 +142,14 @@ def release_store(store):
             continue
         try:
             method()
-        except NotImplementedError:
-            # Not built yet -- fall through and try the next mechanism rather
-            # than reporting success, or storage would silently survive.
+        except (NotImplementedError, PermissionError):
+            # Not this handle's to do -- fall through and try the next
+            # mechanism rather than reporting success, or storage would
+            # silently survive. ``NotImplementedError`` is a method that is
+            # not built yet; ``PermissionError`` is a read-only handle, which
+            # since issue 2.3 refuses to destroy a store it does not own. The
+            # tests that pickle a backend release both copies, and closing is
+            # all the copy was ever entitled to do.
             continue
         except FileNotFoundError:
             # destroy() is not yet idempotent (issue 3.1); a second release of

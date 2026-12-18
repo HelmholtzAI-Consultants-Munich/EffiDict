@@ -7,14 +7,26 @@ Which marker each test carries is deliberate, following the rule written into
 ``test_dict_conformance.py``: a ``strict`` xfail is a claim that the defect shows
 up on *every* run, so only deterministic probes get one. Measured here:
 
-* a single cross-thread backend operation fails 5/5 on SQLite -- deterministic,
-  strict;
+* a single cross-thread backend operation used to fail 5/5 on SQLite --
+  deterministic, strict -- and since issue 2.3 set ``check_same_thread=False``
+  it fails on nothing, so the marker is applied to an empty table;
 * the blocking-eviction probe is deterministic by construction -- strict;
-* joblib destroying the shared storage happens 5/5 -- strict;
-* a *particular* worker's read failing happens 2-3/5, because it depends on when
-  a sibling's ``__del__`` fires -- non-strict;
+* a worker reading an HDF5 store the parent still held failed 3/3 on the lock,
+  which is deterministic and was strict until ``__getstate__`` started
+  releasing the handle; it now carries no marker;
+* joblib destroying the shared storage used to happen 5/5 and now happens on
+  nothing: a worker's copy is read-only and ``destroy`` consults the mode, so
+  that spec carries no marker at all;
+* a *particular* worker's read used to fail 2-3/5 for the same reason, and what
+  is left of it is HDF5 alone, refusing a second process by its own file lock
+  3/3 -- deterministic, so strict, and applied to that backend only;
 * the 8-thread race fails 5/5 at high cache pressure but is still a race --
-  non-strict, with the deterministic pins named.
+  non-strict, with the deterministic pins named;
+* a read or a write holding the HDF5 handle while the store was pickled lost
+  the handle underneath it -- 4 reader threads against one ``pickle.dumps``
+  failed on the first pickle -- and the two specs that pin it park the
+  operation on an event rather than racing it, so they are deterministic and
+  carry no marker.
 
 The three multiprocess specs are written against the Phase 5b contract and stay
 ``xfail`` rather than skipped, so the boundary is documented rather than hidden.
@@ -24,6 +36,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -34,38 +47,67 @@ import pytest
 
 from effidict import (
     EffiDict,
+    Hdf5Backend,
     JSONBackend,
     LRUPolicy,
     PickleBackend,
     SqliteBackend,
 )
 
-from .conftest import release_store
+from .conftest import backend_marks, release_store
 from .helpers import (
     HOLD_SECONDS,
     WAIT_SECONDS,
-    xfail_sqlite_held_write,
 )
 
 pytestmark = pytest.mark.stress
 
 REPO_ROOT = str(Path(__file__).resolve().parents[1])
 
-#: Backends that survive a pickle round-trip today. SQLite holds a live
-#: ``sqlite3.Connection`` and HDF5 an open ``h5py.File``, neither of which can be
-#: pickled, so they cannot reach a worker process at all (issue 2.3).
-PICKLABLE_BACKENDS = {PickleBackend, JSONBackend}
+#: Backends that survive a pickle round-trip. All four since issue 2.3: what
+#: crosses the boundary is the path and a read-only mode, and the handle --
+#: a ``sqlite3.Connection`` or an ``h5py.File``, neither of them picklable --
+#: is dropped and reopened in the child.
+PICKLABLE_BACKENDS = {PickleBackend, JSONBackend, SqliteBackend, Hdf5Backend}
 
-#: Backends whose handle is bound to the thread that opened it.
-THREAD_AFFINE_BACKENDS = {SqliteBackend}
+#: Handle types that must never survive a pickle round-trip. Checked by type
+#: rather than by attribute name so a backend that renames its handle does not
+#: quietly stop being checked. ``h5py`` is optional, so its file type joins
+#: only when it is installed.
+LIVE_HANDLE_TYPES: tuple = (sqlite3.Connection, sqlite3.Cursor)
+try:
+    import h5py as _h5py
+except ImportError:  # pragma: no cover - exercised only without h5py
+    pass
+else:
+    LIVE_HANDLE_TYPES += (_h5py.File,)
 
-#: The worker-process specs below all run over the same restricted set: a
+#: Backends whose handle is bound to the thread that opened it. Empty since
+#: issue 2.3 set ``check_same_thread=False``; kept as the table the spec reads
+#: so a backend that acquires an affinity has somewhere to be declared.
+THREAD_AFFINE_BACKENDS = set()
+
+#: The worker-process specs below run over this set rather than the matrix: a
 #: backend that cannot be pickled never reaches a worker, so parametrizing over
-#: the whole matrix would only re-report issue 2.3, which
-#: ``test_all_backends_are_picklable`` already owns.
+#: all four would only re-report whatever stopped it, which
+#: ``test_all_backends_are_picklable`` already owns. Since issue 2.3 the two
+#: are the same four backends and the restriction selects nothing, which is the
+#: point of reading the table rather than naming backends here: when one stops
+#: being picklable, these specs follow without being edited.
+#:
+#: Built through ``backend_marks`` rather than from the bare classes. Naming
+#: ``backend_cls`` in a ``parametrize`` overrides the fixture, and with it the
+#: optional-dependency skips the fixture would have applied -- which began to
+#: matter when issue 2.3 put ``Hdf5Backend`` in this set. Without h5py
+#: installed these four specs then built a backend that raises ``ImportError``:
+#: the unmarked spec reported it as a failure, and the three xfailed ones
+#: absorbed it, which is the drift their own docstrings warn about.
 over_picklable_backends = pytest.mark.parametrize(
-    "backend_cls", sorted(PICKLABLE_BACKENDS, key=lambda c: c.__name__),
-    ids=lambda cls: cls.__name__,
+    "backend_cls",
+    [
+        pytest.param(cls, id=cls.__name__, marks=backend_marks(cls))
+        for cls in sorted(PICKLABLE_BACKENDS, key=lambda c: c.__name__)
+    ],
 )
 
 
@@ -104,9 +146,13 @@ def _worker_write(store, key, value):
 def test_backend_is_usable_from_another_thread(request, backend_cls, storage_dir):
     """A backend opened in one thread must be usable from another.
 
-    The deterministic half of thread safety, and the reason the stress test below
-    cannot be strict: SQLite binds its connection to the creating thread, so a
-    single cross-thread read fails every time, with no race involved.
+    The deterministic half of thread safety. It was also the reason the stress
+    test below could not be strict: SQLite bound its connection to the creating
+    thread, so a single cross-thread read failed every time with no race
+    involved. Issue 2.3 removed that refusal, and
+    ``THREAD_AFFINE_BACKENDS`` is empty -- the branch below now marks nothing
+    and is kept as the table's reader, so a backend that acquires an affinity
+    has somewhere to declare it.
     """
     if backend_cls in THREAD_AFFINE_BACKENDS:
         request.applymarker(
@@ -153,10 +199,13 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
 
     Issue 1.2 closed the eviction gap -- the store writes a victim out before
     dropping it, under one lock -- so the three file-backed backends now pass
-    outright. SQLite still raises ``ProgrammingError`` across threads, so it
-    keeps the marker until issue 2.3. Not strict even there: scheduling decides
-    which thread reaches the connection first, and a bet that every run loses is
-    the kind of marker that XPASSes in CI at the worst moment. The deterministic
+    outright. SQLite kept the marker for the ``ProgrammingError`` it raised
+    across threads; issue 2.3 removed that, and what is left is the thread
+    *safety* the connection still lacks, which waits on the lock from issue
+    5.1. Not strict, and that is why it reads as an XPASS today rather than a
+    failure: scheduling decides which thread reaches the connection first, and
+    a bet that every run loses is the kind of marker that XPASSes in CI at the
+    worst moment. The deterministic
     pins for the same defects are ``test_backend_is_usable_from_another_thread``
     above and ``test_reader_never_observes_a_key_mid_eviction`` below, plus 0.4's
     ``test_no_key_is_ever_absent_from_both_tiers``.
@@ -169,8 +218,9 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
             pytest.mark.xfail(
                 strict=False,  # a race; see the docstring
                 reason=(
-                    "concurrent writers lose keys: SQLite raises "
-                    "ProgrammingError across threads (issue 2.3)"
+                    "concurrent writers lose keys: the SQLite connection is "
+                    "reachable from every thread but not serialised between "
+                    "them, which waits on the lock from issue 5.1"
                 ),
             )
         )
@@ -235,7 +285,7 @@ def test_concurrent_writers_see_every_key(request, backend_cls, make_dict):
     )
 
 
-def test_reader_never_observes_a_key_mid_eviction(request, backend_cls, make_dict):
+def test_reader_never_observes_a_key_mid_eviction(backend_cls, make_dict):
     """A reader must never see a key vanish while it is being written out.
 
     Deterministic by construction: the probe blocks *inside* ``serialize`` on an
@@ -262,13 +312,12 @@ def test_reader_never_observes_a_key_mid_eviction(request, backend_cls, make_dic
     times per stress run. The waits below are 10s liveness bounds, the same ones
     used elsewhere in this file, not timing discriminators.
 
-    Backend-scoped rather than blanket since issue 1.2, which made eviction
-    write *then* drop. On SQLite the evicting write still fails with the
-    thread-affinity error, which this probe asserts rather than swallows, so
-    that backend stays red until issue 2.3.
+    Blanket again since issue 2.3. It was backend-scoped for one release:
+    issue 1.2 made eviction write *then* drop, and on SQLite that write failed
+    outright with the thread-affinity error -- the connection was opened on the
+    main thread and the eviction ran on a worker -- which this probe asserts
+    rather than swallows. ``check_same_thread=False`` removed the refusal.
     """
-    xfail_sqlite_held_write(request, backend_cls)
-
     d = make_dict(max_in_memory=2)
     d["k0"] = "v0"
     d["k1"] = "v1"
@@ -408,7 +457,10 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
     """Every backend must survive a pickle round-trip.
 
     A store that cannot be pickled cannot reach a joblib worker at all, so this
-    gates every other spec in this section.
+    gates every other spec in this section. Since issue 2.3 all four pass and
+    the branch below marks nothing; it stays because ``PICKLABLE_BACKENDS`` is
+    a claim about reality that ``test_picklable_backend_table_matches_reality``
+    re-derives, not a list to be kept in step by hand.
     """
     if backend_cls not in PICKLABLE_BACKENDS:
         request.applymarker(
@@ -428,6 +480,11 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
 
         revived = pickle.loads(pickle.dumps(backend))
 
+        # Closed before the copy reads, for the reason spelled out in the spec
+        # below: with the original still open, HDF5's lazy reopen does not
+        # happen at all.
+        backend.close()
+
         assert revived.deserialize("k") == "v"
     finally:
         # The revived object is a second live handle on the same storage -- a
@@ -437,6 +494,388 @@ def test_all_backends_are_picklable(request, backend_cls, storage_dir):
         for handle in (revived, backend):
             if handle is not None:
                 release_store(handle)
+
+
+def test_a_pickled_backend_carries_no_live_handle(backend_cls, storage_dir):
+    """The path crosses the boundary; the handle is opened on the far side.
+
+    Stronger than "pickling succeeds", which the spec above covers. A handle
+    that survived the trip would be the worse outcome of the two: a descriptor
+    shared across a fork carries one file offset and one set of locks between
+    two processes that each believe they own it, so it would work until two
+    readers moved it under each other. Nothing live is the whole claim.
+
+    Lazily is the other half, and it is the same assertion: nothing is open on
+    arrival, because unpickling is not where reading happens. joblib unpickles
+    wherever it likes and may do it more than once per task.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    revived = None
+    try:
+        backend.serialize("k", "v")
+
+        revived = pickle.loads(pickle.dumps(backend))
+
+        live = sorted(
+            name
+            for name, value in vars(revived).items()
+            if isinstance(value, LIVE_HANDLE_TYPES)
+        )
+        assert not live, f"a live handle crossed the boundary: {live}"
+
+        # Closed first, and the spec is weaker without it. HDF5 hands a second
+        # open of the same path *in the same process* the identifier it
+        # already holds: measured, the two files compare equal and the ``"r"``
+        # that was asked for comes back as ``"r+"``. So with the original open
+        # there is no lazy reopen to observe, and the assertion below would be
+        # reading through the very handle this spec exists to prove was not
+        # carried across.
+        #
+        # Between processes the original holds nothing to share: pickling
+        # released its handle, which is what lets a worker in at all. That is
+        # ``test_a_pickled_backend_is_readable_while_the_original_is_alive``,
+        # and it is a different claim from this one.
+        backend.close()
+
+        # And the lazy open, when it does happen, reaches the same store.
+        assert revived.deserialize("k") == "v"
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
+
+
+def test_a_pickled_backend_will_not_write(backend_cls, storage_dir):
+    """A store that arrived from somewhere else is a reader.
+
+    One process owns the store and holds a cache of keys that are not on disk
+    yet, so a child that wrote would be writing underneath an owner that does
+    not know it happened -- and on the two file-per-key backends nothing
+    underneath would stop it, since their writes are ``open`` and
+    ``os.remove`` on a directory the child may well be allowed to write.
+
+    The refusal is asserted for both single-key writes, since a delete corrupts
+    as thoroughly as a write and reaches the store by a different method.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    revived = None
+    try:
+        backend.serialize("k", "v")
+        revived = pickle.loads(pickle.dumps(backend))
+
+        for write in (lambda: revived.serialize("k", "other"),
+                      lambda: revived.del_item("k")):
+            with pytest.raises(PermissionError) as refused:
+                write()
+            assert "read" in str(refused.value).lower(), (
+                f"refusal does not say the store is read-only: {refused.value}"
+            )
+
+        assert backend.deserialize("k") == "v", "the store was written anyway"
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
+
+
+def test_a_pickled_backend_will_not_destroy_the_store(backend_cls, storage_dir):
+    """And a delete of the whole store is the one that had no refusal at all.
+
+    The companion to the spec above, and the gap it closes is the wider of the
+    two: ``mode`` was consulted on writes and nowhere else, so the copy a
+    worker receives could not change one key and could remove every key there
+    is. That is not hypothetical for this library -- a worker copy's
+    ``__del__`` runs when its task ends and reaches ``destroy()`` through
+    ``close()``, which is the oligo-designer-toolsuite failure that
+    ``test_joblib_workers_do_not_destroy_storage`` pins.
+
+    This does not make that spec pass. It still fails, and must: the owning
+    process destroys its own store on collection, and only
+    ``Store.owns_storage`` in issue 3.1 separates owning from holding. What
+    this asserts is the half the mode can answer on its own -- a store reached
+    through a pickle is a reader, in the one respect where "reader" was not
+    being enforced.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    revived = None
+    try:
+        backend.serialize("k", "v")
+        path = backend.storage_path
+        revived = pickle.loads(pickle.dumps(backend))
+
+        with pytest.raises(PermissionError) as refused:
+            revived.destroy()
+        assert "read" in str(refused.value).lower(), (
+            f"refusal does not say the store is read-only: {refused.value}"
+        )
+
+        assert os.path.exists(path), "the read-only copy destroyed the store"
+        assert backend.deserialize("k") == "v", "the store did not survive intact"
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
+
+
+_READER = textwrap.dedent(
+    """
+    import pickle, sys
+    sys.path.insert(0, {repo!r})
+    backend = pickle.loads(sys.stdin.buffer.read())
+    print(backend.deserialize("k"))
+    """
+)
+
+
+def test_a_pickled_backend_is_readable_while_the_original_is_alive(
+    backend_cls, storage_dir
+):
+    """Handing a store out must not require giving it up.
+
+    The deterministic pin for what ``test_joblib_workers_can_read`` exercises
+    through a process pool, and the half of it that was HDF5's alone. Its lock
+    refuses a reader while any writer holds the file and does not ask whether
+    that writer has work left, so a parent that had written everything and
+    flushed refused 300 reads out of 300 -- the arrangement
+    ``Hdf5Backend.__init__`` calls the supported one was the arrangement it
+    could not do.
+
+    Asserted in both directions, because releasing the handle has to be
+    distinguishable from closing it. A backend that answered this spec by
+    ending itself would be no use to the caller who still holds it, and the
+    reads and the write after the child are what say the difference. A
+    subprocess rather than ``multiprocessing``, following the Phase 5b specs
+    below: a failure shows the child's own traceback.
+    """
+    backend = backend_cls(str(storage_dir / "store"))
+    try:
+        backend.serialize("k", "v")
+
+        # The parent is neither closed nor collected here. That is the point.
+        blob = pickle.dumps(backend)
+        child = subprocess.run(
+            [sys.executable, "-c", _READER.format(repo=REPO_ROOT)],
+            input=blob,
+            capture_output=True,
+            timeout=120,
+        )
+
+        assert child.returncode == 0, (
+            f"a child could not read the store the parent still holds:\n"
+            f"{child.stderr.decode()}"
+        )
+        assert child.stdout.decode().strip() == "v"
+
+        assert backend.deserialize("k") == "v", "the parent lost its own store"
+        backend.serialize("later", "w")
+        assert backend.deserialize("later") == "w", (
+            "the parent could not write after handing the store out"
+        )
+    finally:
+        release_store(backend)
+
+
+#: How long a handle release that nothing excludes is given to get through.
+#: A liveness bound in one direction only: the two specs below assert what the
+#: operation in flight returned, never how long anything took, so a release
+#: slower than this makes them miss a defect rather than report one that is
+#: not there. Measured, an unexcluded release finished in under a millisecond.
+RELEASE_SECONDS = 1.0
+
+
+def _hdf5_only(test):
+    """Apply the skip the matrix fixture gives HDF5, to an unparametrized spec.
+
+    The two specs below are HDF5's alone -- it is the only backend that holds
+    a handle between calls, so it is the only one with a handle to lose -- and
+    parametrizing over a single backend to get the skip would only hide that.
+    The reason still comes from ``backend_marks``, so an optional dependency
+    is declared in one place.
+    """
+    for mark in backend_marks(Hdf5Backend):
+        test = mark(test)
+    return test
+
+
+class _PausingHdf5Backend(Hdf5Backend):
+    """An ``Hdf5Backend`` that can be parked once with a handle in hand.
+
+    The window this stands for is a few bytecodes wide: an operation reaches
+    through :attr:`Hdf5Backend.file`, and everything it does next -- a
+    dataset, its attributes, its values -- is against objects that closing the
+    file invalidates. Measured on the unfixed code, four reader threads
+    against one ``pickle.dumps`` and a 1 us switch interval failed on the
+    first pickle with ``RuntimeError: Unable to synchronously get dataspace
+    (identifier is not of specified type)``. Holding the window open with an
+    event is what turns that into a spec; the real race is what it stands for,
+    and the spec must not depend on how the real one is scheduled.
+
+    Armed explicitly rather than on first use, because the operation that sets
+    the fixture up reaches the handle too.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.reached = threading.Event()
+        self.resume = threading.Event()
+        self.armed = False
+        super().__init__(*args, **kwargs)
+
+    @property
+    def file(self):
+        handle = super().file
+        if self.armed:
+            self.armed = False
+            self.reached.set()
+            self.resume.wait(WAIT_SECONDS)
+        return handle
+
+
+def _park_then_pickle(backend, work):
+    """Run ``work`` until it has a handle, pickle the backend, let it finish.
+
+    Returns what ``work`` returned, or re-raises what it raised, which is the
+    whole of what the two specs assert on. The release is given
+    ``RELEASE_SECONDS`` to complete: unexcluded it takes none of that and the
+    handle is gone before ``work`` resumes, which is the arrangement that used
+    to fail; excluded it is still waiting when the bound runs out, and waiting
+    is the fix.
+    """
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = work()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below, in the test
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run)
+    released = threading.Event()
+
+    def release():
+        pickle.dumps(backend)
+        released.set()
+
+    pickler = threading.Thread(target=release)
+    try:
+        backend.armed = True
+        worker.start()
+        assert backend.reached.wait(WAIT_SECONDS), (
+            "the operation never reached the handle"
+        )
+        pickler.start()
+        released.wait(RELEASE_SECONDS)
+    finally:
+        backend.resume.set()
+        worker.join(WAIT_SECONDS)
+        pickler.join(WAIT_SECONDS)
+    assert not worker.is_alive() and not pickler.is_alive()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+#: Every operation that reads through the HDF5 handle, with the answer it owes
+#: for a store holding ``{"k": "v"}``. One row per operation rather than one
+#: spec for the interesting one: they all reach the handle the same way and all
+#: go on using what it gave them, so a lock on some of them is not a fix, and a
+#: table is what makes the next one that is added fail here rather than pass by
+#: not being thought of. ``del_item`` is asked what it did instead of what it
+#: returned, since it returns nothing either way.
+HANDLE_READS = {
+    "count": (lambda b: b.count(), 1),
+    "del_item": (lambda b: (b.del_item("k"), b.has("k"))[1], False),
+    "deserialize": (lambda b: b.deserialize("k"), "v"),
+    "has": (lambda b: b.has("k"), True),
+    "keys": (lambda b: b.keys(), ["k"]),
+}
+
+
+@_hdf5_only
+@pytest.mark.parametrize("operation", sorted(HANDLE_READS))
+def test_pickling_does_not_take_the_handle_from_a_read_in_flight(
+    storage_dir, operation
+):
+    """An operation part-way through the handle must finish, pickle or no pickle.
+
+    ``__getstate__`` lets go of the HDF5 handle, and it runs on whichever
+    thread called ``pickle`` -- not under :class:`Store`'s lock, and not
+    coverable by it: measured, ``Store.__getstate__`` has returned before the
+    backend's is entered, so a lock held there spans the state copy and
+    nothing else. The handle therefore needs a lock of its own, and this is
+    what it is for.
+
+    Asserted on the answer rather than on the handle, because the handle is
+    the mechanism and the answer is the contract: a worker being handed the
+    store is not a reason for a reader in this process to see a closed file.
+    """
+    call, expected = HANDLE_READS[operation]
+    backend = _PausingHdf5Backend(str(storage_dir / "store.h5"))
+    try:
+        backend.serialize("k", "v")
+        assert _park_then_pickle(backend, lambda: call(backend)) == expected
+    finally:
+        backend.resume.set()
+        release_store(backend)
+
+
+@_hdf5_only
+def test_pickling_does_not_take_the_handle_from_a_write_in_flight(storage_dir):
+    """The same, for the half of ``serialize`` that replaces an existing key.
+
+    Overwriting is the case that shows it. ``serialize`` deletes the old
+    dataset before creating the new one, and h5py answers ``False`` to ``in``
+    on a file that has been closed rather than refusing -- so a release
+    landing between those two steps turned a replacement into a create over a
+    name that is still there, and the write failed outright instead of losing
+    the race quietly.
+    """
+    backend = _PausingHdf5Backend(str(storage_dir / "store.h5"))
+    try:
+        backend.serialize("k", "first")
+        _park_then_pickle(backend, lambda: backend.serialize("k", "second"))
+        assert backend.deserialize("k") == "second"
+    finally:
+        backend.resume.set()
+        release_store(backend)
+
+
+def test_sqlite_is_configured_for_shared_access(storage_dir):
+    """The three settings that make a shared SQLite store usable, read back.
+
+    Asserted rather than assumed because each one is invisible until the moment
+    it is needed: WAL shows only when a reader meets a writer, the busy timeout
+    only when two writers meet. A connection that quietly lost them behaves
+    exactly like one that has them until then, which is the worst time to find
+    out.
+
+    Read off a live connection rather than from the statements that set them --
+    ``journal_mode`` lives in the database file and could have been refused,
+    and the point is what the connection ended up with.
+    """
+    backend = SqliteBackend.create(str(storage_dir / "store.db"))
+    revived = None
+    try:
+        assert backend.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert backend.conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0, (
+            "a contended statement would raise SQLITE_BUSY rather than wait"
+        )
+        # NORMAL is 1. FULL (2) is the default outside WAL and buys durability
+        # WAL already provides short of power loss, at an fsync per commit.
+        assert backend.conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+        # The worker's connection is the one that meets a held write lock, and
+        # it is opened by different code, so it is asserted separately.
+        revived = pickle.loads(pickle.dumps(backend))
+        assert revived.conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
+
+        # Read-only in the connection, not only in the wrapper's own check:
+        # the URI mode is what still refuses if anything reaches past it.
+        with pytest.raises(sqlite3.OperationalError):
+            revived.conn.execute("REPLACE INTO data VALUES ('x', '1')")
+    finally:
+        if revived is not None:
+            revived.close()
+        release_store(backend)
 
 
 def test_picklable_backend_table_matches_reality(backend_cls, storage_dir):
@@ -488,24 +927,22 @@ def test_the_facade_survives_a_pickle_round_trip(backend_cls, storage_dir):
 
 
 @over_picklable_backends
-@pytest.mark.xfail(
-    strict=False,  # depends on when a sibling worker is collected; see below
-    reason=(
-        "a worker's __del__ destroys the shared storage, so sibling workers read "
-        "from a store that has already been deleted (issue 3.1)"
-    ),
-)
 def test_joblib_workers_can_read(backend_cls, storage_dir):
     """Worker processes must be able to read the store handed to them.
 
-    Not strict: whether a *given* worker's read fails depends on whether a sibling
-    has already been collected, measured at 2-3 failures in 5 runs. The
-    deterministic pin for the same defect is
-    ``test_joblib_workers_do_not_destroy_storage`` below, which fails 5/5.
+    All four now do, and it took two fixes that looked like one. This was a
+    non-strict expected failure at 2-3 runs in 5 because a sibling worker's
+    ``__del__`` destroyed the store the others were still reading; once
+    ``destroy`` consulted the mode, three backends passed and HDF5 kept
+    failing 3/3 with ``BlockingIOError``. That second failure was never about
+    ownership. HDF5's lock refuses a reader while any writer holds the file,
+    and it does not ask whether that writer has work left -- a parent that had
+    written everything and flushed refused 300 reads out of 300. Letting go of
+    the handle at ``__getstate__`` is what answers it.
 
-    Restricted to the backends that can be pickled at all -- SQLite and HDF5 are
-    blocked earlier by issue 2.3, and ``test_all_backends_are_picklable`` owns
-    that finding.
+    What stays out of contract is a parent that writes *while* workers read.
+    Nothing here makes that safe, SWMR included; ``Hdf5Backend.__init__`` says
+    why.
     """
     joblib = pytest.importorskip("joblib")
 
@@ -527,19 +964,23 @@ def test_joblib_workers_can_read(backend_cls, storage_dir):
 
 
 @over_picklable_backends
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "a worker process owns the storage it was handed, so its __del__ deletes "
-        "the parent's cache mid-run (issue 3.1)"
-    ),
-)
 def test_joblib_workers_do_not_destroy_storage(backend_cls, storage_dir):
     """The oligo-designer-toolsuite bug, as a spec.
 
-    Handing a store to workers must leave it intact. Today the storage is gone
-    5/5 by the time ``Parallel`` returns, because each worker's copy runs
-    ``__del__`` when its task ends and that path still calls ``destroy()``.
+    Handing a store to workers must leave it intact. The storage used to be
+    gone 5/5 by the time ``Parallel`` returns: each worker's copy runs
+    ``__del__`` when its task ends, that path reaches ``destroy()``, and
+    nothing asked whether the copy owned what it was deleting. ``destroy``
+    now consults the mode, which :meth:`DiskBackend.__getstate__` sets to
+    ``"r"`` on anything that arrived by pickle, so the copy refuses. Passes
+    4/4.
+
+    What is left to issue 3.1 is everything that is not a worker: the owning
+    process still destroys its own store when it is collected, and a
+    ``copy.copy`` made beside it carries mode ``"a"`` and is refused by
+    nothing. ``Store.owns_storage`` is that mechanism;
+    ``test_copying_does_not_destroy_the_originals_storage`` is where it is
+    pinned, and it is still an expected failure.
     """
     joblib = pytest.importorskip("joblib")
 
