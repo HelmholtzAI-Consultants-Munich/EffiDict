@@ -199,19 +199,26 @@ def _is_regular_file(path) -> bool:
 
 
 def _is_contained_entry(path) -> bool:
-    """Whether reading or writing ``path`` stays inside the store's directory.
+    """Whether the name at ``path`` leads only to what is at it.
 
     A plain file at that exact path. Not a directory, not a fifo, and -- the
     one that is easy to miss -- not a symlink, whatever it points at. Each of
     those is a name through which an operation on a key would reach somewhere
-    the store does not own.
+    else: a second door behind the first.
 
-    **It does not establish that the store wrote the file**, and it cannot:
-    nothing in an inode records who made it, and a plain file somebody else
-    put in the directory is indistinguishable from one this store created.
-    What is ruled out is the *reaching outside*, which is the whole of what
-    these checks are for. :class:`DiskBackend` says what follows from that
-    about the directory itself.
+    **It does not ask where ``path`` is.** It is handed a path and answers
+    about the last component of it; nothing here compares the path against
+    the store's directory, and nothing here would notice if it were already
+    outside. That is not an oversight on the read side, where ``_entry_path``
+    has refused such a key before this is reached -- but it is the live hole
+    on the write side, which still joins the key on unsanitised. The two
+    ``serialize`` methods say so, and two strict ``xfail`` specs hold it.
+
+    **It does not establish that the store wrote the file** either, and it
+    cannot: nothing in an inode records who made it, and a plain file somebody
+    else put in the directory is indistinguishable from one this store
+    created. :class:`DiskBackend` says what follows from that about the
+    directory itself.
 
     Measured before this existed: a symlink planted in a Pickle or JSON store
     and pointing at a file a directory above it was reported present by
@@ -1279,14 +1286,34 @@ class PickleBackend(DiskBackend):
         self._open_directory(mode)
 
     def serialize(self, key, value):
-        """Write the key's entry, never through a symlink wearing its name.
+        """Write the key's entry, never through a link wearing its name.
 
-        Still ``os.path.join`` rather than :meth:`_entry_path`: the write side
-        is deliberately not routed through there, for the reason that method
-        gives. ``_open_contained_entry`` is a different rule and belongs on both
-        sides -- it is about what is *at* the path, not about what the key is
-        allowed to name, and issue 7.1 refusing ``"../escaped"`` would not
-        have stopped a link called ``"k"``.
+        ``_open_contained_entry`` is about what is *at* the path, not about
+        where the key sent it. Both rules are needed and neither substitutes
+        for the other: issue 7.1 would not have stopped a link called ``"k"``,
+        and this does not stop ``"../escaped"``.
+
+        **The key is still joined on unsanitised, and that still escapes.**
+        Measured, in a store one directory down: ``serialize("../escaped", v)``
+        writes ``escaped`` beside the store, and an absolute key writes
+        wherever it points -- ``os.path.join`` discards everything before an
+        absolute segment. ``has``, ``deserialize`` and ``del_item`` all refuse
+        such a key through :meth:`_entry_path`, so what is written is
+        unreachable afterwards: measured, ``keys()`` stayed empty and ``has``
+        answered ``False`` about the key just written.
+
+        Not closed here, and the reason is what issue 7.1 is for.
+        ``test_empty_and_overlong_keys`` fixes the direction: 7.1 sanitises
+        the *storage name* and leaves the keyspace alone, because every one of
+        these is a valid ``dict`` key and refusing it would be a deviation
+        from ``dict`` rather than a fix. Routing this through
+        :meth:`_entry_path` would refuse it, which is the one answer that
+        direction rules out, and silently dropping the write would lose the
+        value instead of misplacing it. What closes it is an encoding of the
+        key into a name that cannot leave the directory, which is a change to
+        how every entry is stored. ``test_key_traversal_is_neutralised`` and
+        ``test_keys_cannot_write_outside_the_storage_tree`` hold it, strict,
+        until then.
         """
         self._refuse_write()
         with _open_contained_entry(os.path.join(self.storage_path, key), "wb") as f:
@@ -1305,11 +1332,13 @@ class PickleBackend(DiskBackend):
         rule was applied to the probe and to nothing else, so the one call
         that acts on a key went on deriving a location from it unchecked.
 
-        The write side is deliberately not routed through here.
-        ``serialize("../escaped", v)`` still escapes, which is the defect
-        ``test_key_traversal_is_neutralised`` pins against issue 7.1; closing
-        it here would answer half of that spec in the backend that should be
-        refusing the key outright.
+        The write side is deliberately not routed through here, and
+        ``serialize("../escaped", v)`` still escapes because of it. Refusing
+        is the right answer for a *read*, where there is nothing to return
+        either way, and the wrong one for a write: issue 7.1 sanitises the
+        storage name and keeps the keyspace, so a key that is legal for
+        ``dict`` has to stay legal here. ``serialize`` says what that leaves
+        open and what closes it.
         """
         if not _names_one_entry(key):
             return None
@@ -1709,18 +1738,25 @@ class JSONBackend(DiskBackend):
         rule was applied to the probe and to nothing else, so the one call
         that acts on a key went on deriving a location from it unchecked.
 
-        The write side is deliberately not routed through here.
-        ``serialize("../escaped", v)`` still escapes, which is the defect
-        ``test_key_traversal_is_neutralised`` pins against issue 7.1; closing
-        it here would answer half of that spec in the backend that should be
-        refusing the key outright.
+        The write side is deliberately not routed through here, and
+        ``serialize("../escaped", v)`` still escapes because of it. Refusing
+        is the right answer for a *read*, where there is nothing to return
+        either way, and the wrong one for a write: issue 7.1 sanitises the
+        storage name and keeps the keyspace, so a key that is legal for
+        ``dict`` has to stay legal here. ``serialize`` says what that leaves
+        open and what closes it.
         """
         if not _names_one_entry(key):
             return None
         return self._file_path(key)
 
     def serialize(self, key, value):
-        """The same no-follow write as Pickle's, for the same reason."""
+        """The same no-follow write as Pickle's, and the same live escape.
+
+        ``self._file_path`` rather than :meth:`_entry_path`, so a ``".."`` or
+        absolute key still leaves the store -- measured, ``escaped.json``
+        beside it. Pickle's ``serialize`` says why that waits for issue 7.1.
+        """
         self._refuse_write()
         with _open_contained_entry(self._file_path(key), "w") as f:
             json.dump(value, f)

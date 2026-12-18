@@ -324,7 +324,9 @@ def test_key_traversal_is_neutralised(request, backend_cls, probe_backend):
                 strict=True,
                 reason=(
                     f"{backend_cls.__name__} joins the key onto its storage path "
-                    f"unsanitised, so '..' writes outside the store (issue 7.1)"
+                    f"unsanitised, so '..' writes outside the store (issue 7.1). "
+                    f"The Readme carries this as a known gap: clearing this "
+                    f"marker is where that bullet goes"
                 ),
             )
         )
@@ -378,7 +380,8 @@ def test_keys_cannot_write_outside_the_storage_tree(
                 reason=(
                     f"{backend_cls.__name__} joins the key onto its storage path "
                     f"unsanitised, so a {label} key writes outside the store "
-                    f"(issue 7.1)"
+                    f"(issue 7.1). The Readme carries this as a known gap: "
+                    f"clearing this marker is where that bullet goes"
                 ),
             )
         )
@@ -1031,3 +1034,38 @@ def test_a_planted_pickle_entry_runs_what_the_file_says(storage_dir):
         )
     finally:
         release_store(backend)
+
+
+@over_path_per_key
+def test_an_escaping_key_is_lost_as_well_as_misplaced(backend_cls, probe_backend):
+    """A key that writes outside the store cannot be read back either.
+
+    The other half of the known gap, and the half nothing stated. The
+    containment specs above say the file lands outside; this says what happens
+    to the *value*. ``serialize`` joins the key on unsanitised while ``has``,
+    ``deserialize`` and ``del_item`` all go through ``_entry_path``, which
+    refuses it -- so the write succeeds, somewhere else, and every way back to
+    it answers "no such key". Measured: the file appears beside the store,
+    ``keys()`` stays empty and ``has`` says ``False`` about the key just
+    written.
+
+    Asserted so the Readme's "unreachable as well as misplaced" is a fact
+    about the code rather than a claim about it. It goes when issue 7.1 lands,
+    together with that bullet and the strict markers above: once the key is
+    encoded into a safe name it will round-trip like any other, and this spec
+    will be describing something that no longer happens.
+    """
+    assert backend_cls in TRAVERSAL_ESCAPES, (
+        "this spec describes the escaping backends; the table no longer says "
+        "this one escapes"
+    )
+    key = KEY_PROBES["traversal"]
+
+    probe_backend.serialize(key, "v")
+
+    assert probe_backend.keys() == [], (
+        f"the escaping write was listed after all: {probe_backend.keys()!r}"
+    )
+    assert probe_backend.has(key) is False
+    with pytest.raises(KeyError):
+        probe_backend.deserialize(key)

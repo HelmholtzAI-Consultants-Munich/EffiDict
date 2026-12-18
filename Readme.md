@@ -110,10 +110,20 @@ Notes:
   Anything else sharing that directory — a symlink, a hard link to a file elsewhere, a
   subdirectory — is not an entry: it is not listed by `keys()`, not counted, not read,
   not removed, and writing a key whose name is already taken by one raises rather than
-  opening it. The store does not reach outside its own directory, and it does not tidy
-  away what it did not put there.
-- **The storage location is trusted.** That rule decides whether an operation on a key
-  stays inside the store's directory; it cannot decide who wrote what is in it. A plain
+  opening it. Nothing planted in the directory gives the store a way out of it, and it
+  does not tidy away what it did not put there.
+- **Known gap: a key that is itself a path still escapes on write.** Pickle and JSON
+  build an entry's filename by joining the key onto the storage path, so
+  `d["../escaped"] = v` writes `escaped` next to the store, and an absolute key writes
+  wherever it points. Reads and deletes already refuse such a key, which makes the
+  written file unreachable as well as misplaced — `keys()` does not list it and
+  `"../escaped" in d` is False. SQLite keeps keys in a column and HDF5 keeps them inside
+  its own file, so neither is affected. The fix is to encode the key into a safe
+  filename rather than to reject it — these are legal `dict` keys and must stay legal —
+  which changes how every entry is named, so it is its own piece of work. Until then,
+  keep path-shaped keys out of the Pickle and JSON backends.
+- **The storage location is trusted.** That rule decides whether a name in the store's
+  directory leads out of it; it cannot decide who wrote what is in it. A plain
   file someone else puts there is read as that key's value and replaced when the key is
   written — no check on a file can tell it from an entry, and anyone who can add one can
   equally rewrite an entry the store did create. For `PickleBackend` that is the usual
